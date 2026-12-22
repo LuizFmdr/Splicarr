@@ -8,5 +8,6 @@ splicarr/static/**
 !splicarr/static/index.html
 !splicarr/static/app.css
 !splicarr/static/app.js
+!splicarr/static/login.html
 !icon.svg
 !LICENSE

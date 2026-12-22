@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Login · Splicarr</title>
+    <link rel="icon" href="/icon.svg" />
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <main class="login">
+      <form method="post" action="/login">
+        <h1><img src="/icon.svg" alt="" width="48" height="48" />Splicarr</h1>
+        <!-- error -->
+        <label>Username<input name="username" autocomplete="username" required autofocus /></label>
+        <label
+          >Password<input
+            name="password"
+            type="password"
+            autocomplete="current-password"
+            required
+        /></label>
+        <label class="remember"><input name="remember" type="checkbox" value="1" />Remember me</label>
+        <button type="submit">Login</button>
+      </form>
+    </main>
+  </body>
+</html>

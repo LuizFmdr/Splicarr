@@ -1,4 +1,3 @@
-import base64
 import json
 import os
 import tempfile
@@ -6,6 +5,7 @@ import threading
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
+from urllib.parse import urlencode
 from unittest.mock import patch
 
 from splicarr.arr import Arr
@@ -38,12 +38,32 @@ class InterfaceTests(unittest.TestCase):
         thread.start()
         self.addCleanup(thread.join)
         self.addCleanup(self.server.shutdown)
+        res = self.login("admin", "example-test-only")
+        self.assertEqual(res.getheader("Location"), "/")
+        self.cookie = res.getheader("Set-Cookie").split(";")[0]
         self.headers = {
-            "Authorization": "Basic " + base64.b64encode(b"admin:example-test-only").decode(),
+            "Cookie": self.cookie,
             "Content-Type": "application/json",
             "X-Splicarr": "1",
         }
         self.app = {"SONARR_URL": "https://sonarr.example.invalid/base", "SONARR_KEY": "test-only"}
+
+    def login(self, username, password, remember=False):
+        form = {"username": username, "password": password}
+        if remember:
+            form["remember"] = "1"
+        client = HTTPConnection(*self.server.server_address, timeout=5)
+        self.addCleanup(client.close)
+        client.request(
+            "POST",
+            "/login",
+            urlencode(form),
+            {"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        res = client.getresponse()
+        res.read()
+        self.assertEqual(res.status, 303)
+        return res
 
     def request(self, path, body=None, expected=200, headers=None):
         client = HTTPConnection(*self.server.server_address, timeout=3)
@@ -67,18 +87,39 @@ class InterfaceTests(unittest.TestCase):
             client.close()
 
     def test_authentication_assets_and_request_guard(self):
-        for path in ("/", "/app.css", "/app.js", "/icon.svg", "/api/state"):
-            self.request(path, headers={}, expected=401)
+        for path in ("/", "/app.js"):
+            self.request(path, headers={}, expected=303)
             self.assertTrue(self.request(path))
+        for path in ("/login", "/app.css", "/icon.svg"):
+            self.assertTrue(self.request(path, headers={}))
+        self.assertEqual(self.request("/api/state", headers={}, expected=401)["error"], "Sign in required")
+        self.assertTrue(self.request("/api/state"))
         self.request("/../private/settings.json", expected=404)
         self.request(
             "/api/settings",
             {},
-            headers={"Authorization": self.headers["Authorization"]},
+            headers={"Cookie": self.cookie},
             expected=403,
         )
         with self.assertRaises(ValueError):
             Server(("127.0.0.1", 0), "short", self.wake, {})
+
+    def test_login_page_sessions_and_logout(self):
+        with patch("splicarr.web.time.sleep"):
+            for username, password in (("admin", "wrong-password-x"), ("Admin", "example-test-only")):
+                res = self.login(username, password)
+                self.assertEqual(res.getheader("Location"), "/login?failed")
+                self.assertIsNone(res.getheader("Set-Cookie"))
+        self.assertIn(b"Incorrect username or password", self.request("/login?failed", headers={}))
+        self.assertNotIn(b"Incorrect", self.request("/login", headers={}))
+        self.assertNotIn("Max-Age", self.login("admin", "example-test-only").getheader("Set-Cookie"))
+        cookie = self.login("admin", "example-test-only", remember=True).getheader("Set-Cookie")
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+        self.assertIn("Max-Age=2592000", cookie)
+        self.request("/logout", headers={"Cookie": self.cookie}, expected=303)
+        self.request("/api/state", headers={"Cookie": self.cookie}, expected=401)
+        self.request("/api/state", headers={"Cookie": cookie.split(";")[0]})
 
     def test_first_run_and_key_redaction(self):
         initial = self.request("/api/state")

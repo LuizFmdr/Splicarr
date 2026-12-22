@@ -687,3 +687,63 @@ dd {
     grid-template-columns: 100px 1fr;
   }
 }
+#logout {
+  color: var(--sub);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.login {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  padding: 16px;
+}
+.login form {
+  display: grid;
+  gap: 14px;
+  width: min(100%, 340px);
+  padding: 28px;
+  background: var(--row);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.login h1 {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin: 0 0 8px;
+  font-size: 24px;
+}
+.login label {
+  display: grid;
+  gap: 6px;
+  color: var(--sub);
+}
+.login input:not([type="checkbox"]) {
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--fg);
+}
+.login .remember {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.login button {
+  padding: 9px;
+  background: var(--red);
+  border-radius: 4px;
+  color: #fff;
+  font-weight: 600;
+}
+.login button:hover {
+  color: #fff;
+  filter: brightness(1.1);
+}
+.login .error {
+  margin: 0;
+  color: var(--red);
+}
