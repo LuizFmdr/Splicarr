@@ -54,11 +54,14 @@ Splicarr can also check the external subtitles in your library against the sound
 | --- | --- |
 | Shifted, drifting, or off from some point onward | Moves the lines with [LAPSE](https://github.com/Schwponaco-org/lapse). When the subtitle has to jump back, Splicarr picks the pause where the jump fits, because LAPSE can cut a few lines early. |
 | Belongs to another episode | Looks for the right subtitle among the other episodes in the folder and puts it in place. If none fits, it asks Bazarr to blacklist the download and get another one, up to three times. |
-| Unclear | Nothing. The file is listed for you to look at. |
+| Unclear from the sound alone | With `WHISPER_URL` set, compares the words with a transcript. That settles most of these files, including subtitles with several jumps or the wrong speed. |
+| Still unclear | Nothing. The file is listed for you to look at. |
 
-A subtitle counts as wrong only when it clearly matches a different video in the same folder. Every repaired subtitle is measured again and dropped unless it lands within 0.3 seconds. The first original of each file is kept under `/state/replaced`. Put it back by hand and Splicarr leaves that file alone.
+A subtitle counts as wrong only when it clearly matches a different video in the same folder, or when the transcript is in its language and hardly any words match. A repair made from the sound is measured again and dropped unless it lands within 0.3 seconds. A repair made from a transcript has to place at least 80% of the lines it was not based on within half a second. The first original of each file is kept under `/state/replaced`. Put it back by hand and Splicarr leaves that file alone.
 
 Subtitle tracks inside the video are ignored on purpose. Many external files are extracted from them and share their mistakes.
+
+The transcript needs a Whisper server that speaks the [Wyoming protocol](https://github.com/OHF-Voice/wyoming), such as the one Home Assistant uses for voice. It works only when the soundtrack and the subtitle are in the same language. Allow one to two minutes per unclear episode on a small GPU.
 
 Set `SUBTITLES=check` first, mount the library at the same paths Bazarr uses and read the report. Use `fix` with a writable library mount once you agree with it. With `fix` on, turn off automatic synchronization in Bazarr so that only one tool moves the lines.
 
@@ -69,7 +72,7 @@ docker exec splicarr python3 -m splicarr subtitles "/tv/Example Show/Season 01"
 
 The first command prints the findings. The second checks one folder now. Splicarr looks for new files about every 10 minutes and starts with the newest. The first pass reads the audio of every video that has an external subtitle, so a large library can take days. Results show on the command line only.
 
-Statuses are `ok`, `off` (would be moved), `wrong` (another episode), `unmatched` (another episode, no replacement here and no Bazarr set), `fixed`, `requested` (waiting for Bazarr), `unsure` (seems right, speech too unclear to move it), `suspect` (fits no video in the folder), `held` (a repair did not check out or Bazarr could not help), `restored` and `failed`. Shows with constant music, laughter or little dialogue often end up `unsure`. Forced subtitles are skipped. Two languages are never mixed.
+Statuses are `ok`, `off` (would be moved), `wrong` (another episode), `unmatched` (another episode, no replacement here and no Bazarr set), `fixed`, `requested` (waiting for Bazarr), `unsure` (seems right, speech too unclear to move it), `suspect` (no clear match with any video in the folder), `held` (a repair did not check out or Bazarr could not help), `restored` and `failed`. Shows with constant music, laughter or little dialogue often end up `unsure`. Forced subtitles are skipped. Two languages are never mixed.
 
 ## Command-line dry run
 
@@ -114,6 +117,7 @@ For continuous monitoring, replace `--rm --name splicarr-check` with `-d --name 
 | `SUBTITLES` | `off` | `check` reports subtitle problems, `fix` repairs them. Independent of `DRY_RUN`. |
 | `LIBRARY` | `/library` | Library directories for the subtitle check, separated by colons. |
 | `BAZARR_URL`, `BAZARR_KEY_FILE` | empty, `/keys/bazarr` | Optional. Lets `fix` replace a wrong download. Bazarr must see the library at the same paths. |
+| `WHISPER_URL` | empty | Optional Wyoming speech-to-text server, for example `tcp://whisper:10300`. |
 | `POLL_SECONDS` | 90 | Time between polls, at least 10 seconds. One worker processes jobs serially. |
 | `GRACE_SECONDS` | 120 | Live delay after first seeing completion, giving native import a chance. |
 | `RESERVE_GIB` | 20 | Extra free space required beyond 115% of the selected clips' total size. |

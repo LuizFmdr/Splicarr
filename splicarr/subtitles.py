@@ -16,6 +16,7 @@ import urllib.request
 from contextlib import closing
 from pathlib import Path
 
+from . import transcript
 from .arr import NoRedirect
 
 VIDEOS = {".mkv", ".mp4", ".m4v", ".avi", ".ts", ".webm"}
@@ -26,6 +27,7 @@ SETTLED = 300  # ms. A repaired file may measure this far off before it is held.
 # pairings in one season none reached 3.9, but one in thirteen landed within the 3 seconds.
 PLAUSIBLE_MS, PLAUSIBLE_SIGMA = 3000, 4.5
 DOWNLOADS = 3  # replacements requested from Bazarr per subtitle
+SURE = 0.8  # share of lines that must land within half a second to trust a transcript
 RESCAN = 600  # seconds between looks for new files
 STAMP = re.compile(rb"(\d{1,3}):(\d\d):(\d\d)[,.](\d{3})")
 
@@ -62,13 +64,39 @@ def cues(data):
     ]
 
 
-def shift(data, offsets):
-    moves = iter(offsets)
+def texts(data):
+    """The text of every SRT cue, in the order of cues()."""
+    try:
+        lines = data.decode("utf-8-sig").splitlines()
+    except UnicodeDecodeError:
+        lines = data.decode("cp1252", errors="replace").splitlines()
+    found, inside = [], False
+    for line in lines:
+        if timing(line.encode()):
+            found.append([])
+            inside = True
+        elif inside and line.strip():
+            found[-1].append(line)
+        else:
+            inside = False
+    return ["\n".join(block) for block in found]
+
+
+def retime(data, times):
+    """Write new cue times. Lines stay in order and never start to overlap."""
+    old = cues(data)
+    placed = []
+    for n, (start, end) in enumerate(times):
+        begin = max(start, placed[-1][0]) if placed else start
+        if placed and old[n - 1][1] <= old[n][0]:
+            placed[-1][1] = min(placed[-1][1], begin)
+        placed.append([begin, max(begin, end)])
+    waiting = iter(placed)
     lines = []
     for line in data.splitlines(keepends=True):
         if timing(line):
-            by = next(moves)
-            line = STAMP.sub(lambda m, by=by: stamp(ms(m) + by), line, count=2)
+            pair = iter(next(waiting))
+            line = STAMP.sub(lambda _, pair=pair: stamp(next(pair)), line, count=2)
         lines.append(line)
     return b"".join(lines)
 
@@ -110,6 +138,22 @@ def place_cuts(times, speech, splits, offsets, reach=20):
     return placed
 
 
+def speech_cache(video, state):
+    info = video.stat()
+    key = hashlib.sha256(f"{video}|{info.st_size}|{info.st_mtime_ns}".encode()).hexdigest()
+    # shortcut: speech files of deleted videos stay (about 10 KB each), prune if that adds up.
+    return state / "speech" / key[:32]
+
+
+def speech_in(video, state):
+    """The stretches of speech LAPSE found in a video it has listened to."""
+    return [
+        tuple(map(int, line.split()[:2]))
+        for file in speech_cache(video, state).glob("*.spans")
+        for line in file.read_text().splitlines()[1:]
+    ]
+
+
 def measure(video, name, data, state, quick=False):
     """Line a subtitle up against the sound. Returns the LAPSE report and the moved subtitle.
 
@@ -117,10 +161,7 @@ def measure(video, name, data, state, quick=False):
     them, so they share the same mistakes and always look perfect. A quick run tries one
     offset for the whole file. That is enough to rule out a wrong episode.
     """
-    info = video.stat()
-    key = hashlib.sha256(f"{video}|{info.st_size}|{info.st_mtime_ns}".encode()).hexdigest()
-    # shortcut: speech files of deleted videos stay (about 10 KB each), prune if that adds up.
-    cache = state / "speech" / key[:32]
+    cache = speech_cache(video, state)
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as folder:
         source = Path(folder) / ("in" + Path(name).suffix.lower())
@@ -145,16 +186,50 @@ def measure(video, name, data, state, quick=False):
         return report, None
     if report["parts"] > 1 and report["ratio"] == 1 and source.suffix == ".srt":
         times = cues(data)
-        speech = [
-            tuple(map(int, line.split()[:2]))
-            for file in cache.glob("*.spans")
-            for line in file.read_text().splitlines()[1:]
-        ]
+        speech = speech_in(video, state)
         if speech and len(times) == report["cues"]:
             splits = place_cuts(times, speech, report["splits"], report["offsets"])
             offsets = [report["offsets"][bisect.bisect_right(splits, i)] for i in range(len(times))]
-            moved = shift(data, offsets)
+            joined = zip(times, offsets, strict=True)
+            moved = retime(data, [(start + by, end + by) for (start, end), by in joined])
     return report, moved
+
+
+def by_words(video, sub, data, state, server):
+    """Compare a subtitle with a transcript when the speech alone settles nothing.
+
+    Returns a status, the moved subtitle if there is one, and a description.
+    """
+    times = cues(data)
+    spans = speech_in(video, state)
+    tag = (language(video, sub) or [""])[0].lower()
+    if sub.suffix.lower() != ".srt" or not times or not spans or not tag:
+        return "unsure", None, ""
+    stream, spoken = transcript.track(video)
+    if spoken != "und" and spoken not in transcript.LANGUAGES.get(tag, (tag,)):
+        return "unsure", None, ""
+    lines = [
+        (start, transcript.said(text)) for (start, _), text in zip(times, texts(data), strict=True)
+    ]
+    sound = transcript.listen(video, stream)
+    # Every fourth stretch is enough to recognize the episode and a subtitle that is fine.
+    heard = transcript.hear(server, sound, spans[::4], tag)
+    share, anchors = transcript.compare(lines, heard)
+    if share < 0.15 and spoken != "und" and sum(len(text) for _, text in heard) >= 150:
+        return "wrong", None, ""
+    if share < 0.5 or len(anchors) < 10:
+        return "unsure", None, ""
+    if transcript.near_share([move for _, move in anchors]) >= SURE:
+        return "ok", None, ""
+    heard = transcript.hear(server, sound, spans, tag)
+    _, anchors = transcript.compare(lines, heard)
+    before = transcript.near_share([move for _, move in anchors])
+    if before >= SURE:
+        return "ok", None, ""
+    after, moved = transcript.follow(times, anchors)
+    if after < SURE or after < before + 0.1:
+        return "unsure", None, ""
+    return "off", retime(data, moved), f"by transcript, lines in sync {before:.0%} to {after:.0%}"
 
 
 def in_range(report, limit):
@@ -236,8 +311,9 @@ class Bazarr:
 
 
 class Checker:
-    def __init__(self, state, fix, bazarr=None, grace=0):
+    def __init__(self, state, fix, bazarr=None, whisper="", grace=0):
         self.state, self.fix, self.bazarr, self.grace = state, fix, bazarr, grace
+        self.whisper = whisper
         self.db = sqlite3.connect(state / "subtitles.db", timeout=60)
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS subtitles (path TEXT PRIMARY KEY, stamp TEXT,"
@@ -298,16 +374,16 @@ class Checker:
         if not waiting:
             return
         # Read everything first. One wrong file can hold the text another episode needs.
-        texts = {sub: sub.read_bytes() for sub in found}
-        doubtful = []
+        contents = {sub: sub.read_bytes() for sub in found}
+        doubtful, misplaced = [], set()
         for sub in waiting:
             video = found[sub]
             backup = self.backup(sub)
-            if backup.exists() and backup.read_bytes() == texts[sub]:
+            if backup.exists() and backup.read_bytes() == contents[sub]:
                 self.record(video, sub, "restored", "original put back by hand, left alone")
                 continue
             try:
-                report, moved = measure(video, sub.name, texts[sub], self.state)
+                report, moved = measure(video, sub.name, contents[sub], self.state)
             except (Unreadable, subprocess.TimeoutExpired) as error:
                 self.record(video, sub, "failed", str(error)[-200:])
                 continue
@@ -315,6 +391,12 @@ class Checker:
                 self.record(video, sub, "ok")
             elif moved is not None:
                 self.repair(video, sub, moved, describe(report))
+            elif (
+                self.whisper and (status := self.ask_whisper(video, sub, contents[sub])) != "unsure"
+            ):
+                if status == "wrong":
+                    doubtful.append(sub)
+                    misplaced.add(sub)
             elif plausible(report):
                 detail = f"seems right, speech too unclear to move it by {describe(report)}"
                 self.record(video, sub, "unsure", detail)
@@ -322,19 +404,33 @@ class Checker:
                 doubtful.append(sub)
         if not doubtful:
             return
-        owners = {sub: self.owner(found[sub], sub, texts[sub], videos) for sub in doubtful}
+        owners = {sub: self.owner(found[sub], sub, contents[sub], videos) for sub in doubtful}
         for sub, owner in owners.items():
             video = found[sub]
-            if owner is None:
-                self.record(video, sub, "suspect", "fits neither this video nor another one here")
+            if owner is None and sub not in misplaced:
+                self.record(video, sub, "suspect", "no clear match here or with another video")
                 continue
-            detail = f"belongs to {owner.stem}"
-            donor = self.donor(video, sub, found, texts, owners)
+            detail = f"belongs to {owner.stem if owner else 'no video in this folder'}"
+            donor = self.donor(video, sub, found, contents, owners)
             if donor:
                 text, name = donor
                 self.repair(video, sub, text, f"{detail}, right one was in {name}", "wrong")
             else:
                 self.download(video, sub, detail)
+
+    def ask_whisper(self, video, sub, data):
+        """Settle a file by its words. The caller handles "wrong" and "unsure"."""
+        try:
+            status, moved, detail = by_words(video, sub, data, self.state, self.whisper)
+        except (subprocess.SubprocessError, LookupError) as error:
+            print("transcript failed", json.dumps(sub.name), type(error).__name__, flush=True)
+            return "unsure"
+        if status == "off" and self.fix:
+            self.replace(sub, moved)
+            status = "fixed"
+        if status not in ("wrong", "unsure"):
+            self.record(video, sub, status, detail)
+        return status
 
     def fit(self, video, name, data):
         """The moved subtitle when it clearly belongs to this video."""
@@ -354,8 +450,8 @@ class Checker:
                 continue
         return None
 
-    def donor(self, video, sub, found, texts, owners):
-        for other, text in texts.items():
+    def donor(self, video, sub, found, contents, owners):
+        for other, text in contents.items():
             if (
                 other == sub
                 or other.suffix != sub.suffix
@@ -401,7 +497,7 @@ def checker(cfg, state, grace=0):
     bazarr = None
     if cfg.bazarr_url:
         bazarr = Bazarr(cfg.bazarr_url, cfg.bazarr_key_file.read_text().strip())
-    return Checker(state, cfg.fix, bazarr, grace)
+    return Checker(state, cfg.fix, bazarr, cfg.whisper_url, grace)
 
 
 def scan(work, folders):

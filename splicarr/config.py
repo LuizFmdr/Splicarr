@@ -36,6 +36,7 @@ class Subtitles:
     fix: bool
     bazarr_url: str
     bazarr_key_file: Path
+    whisper_url: str
 
 
 def path(key, default, values=os.environ):
@@ -96,7 +97,11 @@ def subtitles():
     url = os.getenv("BAZARR_URL", "").strip()
     if url and urlsplit(url).scheme not in ("http", "https"):
         raise ValueError("Invalid BAZARR_URL")
-    return Subtitles(library, mode == "fix", url, path("BAZARR_KEY_FILE", "/keys/bazarr"))
+    whisper = os.getenv("WHISPER_URL", "").strip()
+    if whisper and (urlsplit(whisper).scheme != "tcp" or not urlsplit(whisper).port):
+        raise ValueError("WHISPER_URL must look like tcp://host:10300")
+    key = path("BAZARR_KEY_FILE", "/keys/bazarr")
+    return Subtitles(library, mode == "fix", url, key, whisper)
 
 
 def settings(prefs=None, *, allow_empty=False):

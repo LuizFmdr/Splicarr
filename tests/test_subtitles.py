@@ -4,6 +4,7 @@ import json
 import os
 import random
 import shutil
+import socketserver
 import subprocess
 import tempfile
 import threading
@@ -15,9 +16,9 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from splicarr import subtitles
+from splicarr import subtitles, transcript
 from splicarr.__main__ import main
-from splicarr.subtitles import Bazarr, Checker, cues, measure, pairs, place_cuts, shift
+from splicarr.subtitles import Bazarr, Checker, cues, measure, pairs, place_cuts, retime, texts
 
 
 def srt(times, text="Line"):
@@ -36,10 +37,11 @@ WRONG = answer(400000, verdict="nothing", sigma=3)
 
 
 class CutTests(unittest.TestCase):
-    def test_shift_keeps_text_and_encoding(self):
-        data = srt([(1000, 2000), (5000, 6000)], "Olé --> caf\xe9")
-        moved = shift(data, [500, -9000])
-        self.assertEqual(cues(moved), [(1500, 2500), (0, 0)])
+    def test_retime_keeps_text_encoding_and_order(self):
+        data = srt([(1000, 2000), (5000, 6000), (7000, 8000)], "Olé --> caf\xe9")
+        self.assertEqual(texts(data)[0], "Olé --> café 1")
+        moved = retime(data, [(1500, 2500), (2000, 3000), (1000, 1200)])
+        self.assertEqual(cues(moved), [(1500, 2000), (2000, 2000), (2000, 2000)])
         self.assertEqual(
             [x for x in moved.splitlines() if b"Ol" in x],
             [x for x in data.splitlines() if b"Ol" in x],
@@ -154,6 +156,21 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual(self.rows(work), {"E1": "unsure", "E2": "suspect", "E3": "held"})
         self.assertEqual([s.read_text() for s in subs], ["weak", "lost", "bad"])
 
+    def test_whisper_settles_what_speech_cannot(self):
+        for n, text in enumerate(("right", "late", "alien"), 1):
+            self.add(f"E{n}", text)
+        answers = {
+            b"right": ("ok", None, ""),
+            b"late": ("off", b"moved", "by transcript"),
+            b"alien": ("wrong", None, ""),
+        }
+        with patch.object(subtitles, "by_words", lambda v, s, data, *_: answers[data]):
+            work = Checker(self.state, fix=True, whisper="tcp://x:1")
+            work.folder(self.season)
+        self.assertEqual(self.rows(work), {"E1": "ok", "E2": "fixed", "E3": "unmatched"})
+        self.assertEqual((self.season / "E2.en.srt").read_text(), "moved")
+        self.assertEqual(work.backup(self.season / "E2.en.srt").read_text(), "late")
+
     def test_other_languages_never_donate(self):
         self.add("E1", "b")
         self.add("E2", "a", "pt")
@@ -198,6 +215,90 @@ class CheckerTests(unittest.TestCase):
             {s.name: v.name for s, v in pairs(self.season)[1].items()},
             {"A.en.srt": "A.mkv", "A - Extended.en.hi.srt": "A - Extended.mkv"},
         )
+
+
+class TranscriptTests(unittest.TestCase):
+    """A made-up episode: 120 lines of random words, one stretch of speech per line."""
+
+    def setUp(self):
+        rng = random.Random(2)
+        words = [a + b for a in "bdfgklmnprst" for b in ("ab", "ek", "il", "ot", "un", "ax")]
+        self.lines = [" ".join(rng.sample(words, 5)) for _ in range(120)]
+        self.starts = [4000 * n + rng.randint(0, 900) for n in range(120)]
+        self.heard = [(s, text.split()) for s, text in zip(self.starts, self.lines, strict=True)]
+
+    def subtitle(self, starts, lines=None):
+        data = srt([(s, s + 1500) for s in starts])
+        for n, text in enumerate(lines or self.lines, 1):
+            data = data.replace(b"\nLine %d\r" % n, b"\n" + text.encode() + b"\r")
+        return data
+
+    def ask(self, data, spoken="eng", tag="en"):
+        spans = [(s, s + 1500) for s in self.starts]
+        words = dict(self.heard)
+        with (
+            patch.object(subtitles, "speech_in", return_value=spans),
+            patch.object(transcript, "track", return_value=(1, spoken)),
+            patch.object(transcript, "listen", return_value=b""),
+            patch.object(
+                transcript,
+                "hear",
+                lambda server, sound, spans, tag: [(s, words[s]) for s, _ in spans],
+            ),
+        ):
+            return subtitles.by_words(
+                Path("E1.mkv"), Path(f"E1.{tag}.srt"), data, None, "tcp://x:1"
+            )
+
+    def error(self, data):
+        return max(abs(a - b) for (a, _), b in zip(cues(data), self.starts, strict=True))
+
+    def test_right_wrong_and_foreign(self):
+        self.assertEqual(self.ask(self.subtitle(self.starts))[0], "ok")
+        other = self.subtitle(self.starts, [f"zz{n} yy{n} xx{n} ww{n}" for n in range(120)])
+        self.assertEqual(self.ask(other)[0], "wrong")
+        # An untagged or foreign soundtrack is no proof that the episode is wrong.
+        self.assertEqual(self.ask(other, spoken="und")[0], "unsure")
+        self.assertEqual(self.ask(other, spoken="jpn")[0], "unsure")
+
+    def test_several_jumps(self):
+        late = [s + 1500 + 9000 * (n // 40) for n, s in enumerate(self.starts)]
+        status, moved, _ = self.ask(self.subtitle(late))
+        self.assertEqual(status, "off")
+        self.assertLessEqual(self.error(moved), 100)
+
+    def test_other_frame_rate_with_a_jump(self):
+        fast = [round(s * 25 / 24) + 7000 * (n > 60) for n, s in enumerate(self.starts)]
+        status, moved, _ = self.ask(self.subtitle(fast))
+        self.assertEqual(status, "off")
+        self.assertLessEqual(self.error(moved), 100)
+
+    def test_markup_and_sound_descriptions_are_not_speech(self):
+        text = "<i>JOHN: Don't go.</i>\n[door slams] (sighs) ♪"
+        self.assertEqual(transcript.said(text), ["dont", "go"])
+
+    def test_wyoming_exchange(self):
+        got = []
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                while line := self.rfile.readline():
+                    event = json.loads(line)
+                    got.append((event["type"], self.rfile.read(event.get("payload_length", 0))))
+                    if event["type"] == "audio-stop":
+                        body = json.dumps({"text": "Hello there"}).encode()
+                        head = {"type": "transcript", "data_length": len(body)}
+                        self.wfile.write(json.dumps(head).encode() + b"\n" + body)
+                        return
+
+        server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"tcp://127.0.0.1:{server.server_address[1]}"
+        heard = transcript.hear(url, bytes(64000), [(500, 1500)], "en")
+        self.assertEqual(heard, [(500, ["hello", "there"])])
+        self.assertEqual(got[2], ("audio-chunk", bytes(32000)))
 
 
 class BazarrTests(unittest.TestCase):
@@ -296,7 +397,7 @@ class LapseTests(unittest.TestCase):
         (self.root / "list").write_text(names)
         video = self.root / "a.mkv"
         self.ffmpeg("-f", "concat", "-i", self.root / "list", "-af", "adelay=3000", video)
-        late = shift(srt(times), [500 + 2500 * (n >= 70) for n in range(120)])
+        late = srt([(s + by, e + by) for (s, e), by in zip(times, [500] * 70 + [3000] * 50)])
         report, moved = measure(video, "a.en.srt", late, self.root)
         self.assertEqual((report["verdict"], report["parts"]), ("solid", 2))
         errors = [a[0] - b[0] for a, b in zip(cues(moved), times, strict=True)]
