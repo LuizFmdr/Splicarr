@@ -12,11 +12,11 @@ from collections import Counter, defaultdict
 from .disc import (
     SECTOR,
     Review,
-    check_sector,
     check_source,
     is_dvd,
     is_navigation,
     length,
+    packets,
     parse,
     read_title,
     require,
@@ -26,7 +26,8 @@ from .disc import (
 
 # FFmpeg's parser can give an audio frame the time of the next one. Put it back in line.
 IN_LINE = "if(lte(abs(TS-PREV_OUTPTS-DURATION),1.5*DURATION),PREV_OUTPTS+DURATION,TS)"
-SECOND = 90000  # DVD clock ticks. A copied title starts at one second, not at zero.
+SECOND = 90000  # DVD clock ticks. The copied video starts at one second, not at zero.
+FRAME = 3003
 
 
 def run(args, heartbeat, timeout=7200):
@@ -91,7 +92,7 @@ def identify_dvd(playlist, heartbeat):
     }
 
 
-def shift_timestamp(data, at, offset):
+def shift_time(data, at, offset):
     """Move a 33-bit time, stored as 3 + 15 + 15 bits with a marker bit after each part."""
     a, b, c = struct.unpack_from(">BHH", data, at)
     value = ((a >> 1 & 7) << 30 | b >> 1 << 15 | c >> 1) + offset
@@ -100,71 +101,70 @@ def shift_timestamp(data, at, offset):
     return value
 
 
-def shift_sector(data, at, offset):
-    """Move every time in a DVD sector. Return the first presentation time, if there is one."""
-    limit, at, shown = at + SECTOR, at + 14, None
-    while at + 19 <= limit and data[at : at + 3] == b"\0\0\1":
-        if data[at + 3] == 0xBD or 0xC0 <= data[at + 3] <= 0xEF:
-            if data[at + 7] & 0x80:
-                time = shift_timestamp(data, at + 9, offset)
-                shown = time if shown is None else shown
-            if data[at + 7] & 0x40:
-                shift_timestamp(data, at + 14, offset)
-        at += 6 + int.from_bytes(data[at + 4 : at + 6], "big")
-    return shown
+def sectors(read, cell, heartbeat):
+    for start in range(cell.first, cell.last + 1, 4096):
+        heartbeat()
+        data = bytearray(read(start, min(4096, cell.last + 1 - start)))
+        for at in range(0, len(data), SECTOR):
+            yield data, at
 
 
 def copy_title(playlist, output, heartbeat):
     """Copy the video and audio of a DVD title to one file with one timeline.
 
-    Return the chapter starts with the end of the title, and each subtitle stream as its
-    (milliseconds, position) list and data.
+    Return the clock at the start, at every other chapter and at the end, and for each
+    subtitle stream its (clock, position) list and data.
     """
     title = read_title(playlist)
     read, _ = title_reader(playlist, title.title_set)
-    chapters, subtitles = [], defaultdict(lambda: ([], bytearray()))
-    offset, end, real, stated = 0, SECOND, 1, 1
+    marks, subtitles = [], defaultdict(lambda: ([], bytearray()))
+    offset, begin, end, latest = 0, SECOND, SECOND, 0
     with output.open("xb") as stream:
         for cell in title.cells:
-            begin = until = None
-            for start in range(cell.first, cell.last + 1, 4096):
-                heartbeat()
-                data = bytearray(read(start, min(4096, cell.last + 1 - start)))
-                for at in range(0, len(data), SECTOR):
-                    check_sector(data, at)
-                    if is_navigation(data, at):
-                        now, ends = struct.unpack_from(">II", data, at + 0x39)
-                        if begin is None:
-                            if cell.restarts or abs(now + offset - end) > SECOND / 2:
-                                offset = end - now
-                            if cell.chapter:
-                                chapters.append(now + offset - SECOND)
-                        else:
-                            real += now - begin
-                            stated += until - begin
-                        begin, until = now, ends
-                        continue
-                    shown = shift_sector(data, at, offset)
-                    sector = data[at : at + SECTOR]
-                    substream = sector[0x17 + sector[0x16]]
-                    if sector[0x11] == 0xBD and 0x20 <= substream < 0x40:
+            unit = None
+            for data, at in sectors(read, cell, heartbeat):
+                found = list(packets(data, at))
+                if is_navigation(data, at):
+                    is_first, unit = unit is None, struct.unpack_from(">II", data, at + 0x39)
+                    if is_first:
+                        if cell.restarts or abs(unit[0] + offset - end) > SECOND / 2:
+                            offset = end - unit[0]
+                        opening = unit[0] + offset
+                        if cell.chapter:
+                            marks.append(opening)
+                    continue
+                write = stream.write
+                for kind, place in found:
+                    shown = None
+                    if data[place + 7] & 0x80:
+                        shown = shift_time(data, place + 9, offset)
+                        begin = min(begin, shown)
+                    if data[place + 7] & 0x40:
+                        shift_time(data, place + 14, offset)
+                    if kind == 0xE0:
+                        latest = max(latest, shown or 0)
+                    substream = data[place + 9 + data[place + 8]]
+                    if kind == 0xBD and 0x20 <= substream < 0x40:
                         cues, images = subtitles[substream]
-                        if shown is not None:
-                            cues.append((max(0, shown - SECOND) // 90, len(images)))
-                        images += sector
                         require(len(images) <= 64_000_000, "oversized subtitles")
-                    else:
-                        stream.write(sector)
-            # Some discs ignore repeated film fields and state each unit up to a fifth too short.
-            # Unit starts are right, so they show the error. Correct the end of the last unit.
-            end = offset + begin + round((until - begin) * min(1.25, real / stated))
-    return [*chapters, end - SECOND], subtitles
+                        if shown is not None:
+                            cues.append((shown, len(images)))
+                        write = images.extend
+                write(data[at : at + SECTOR])
+            # Film discs can state a unit up to a fifth too short, because they ignore repeated
+            # fields. The last picture shows the real end. If it has no time, ask the index.
+            stated = offset + unit[1]
+            end = max(stated, latest + FRAME)
+            missing = opening + cell.ticks * 2 - end
+            if latest + 2 * FRAME < stated and missing > FRAME:
+                end += min(missing, (unit[1] - unit[0]) // 4)
+    return [begin, *marks[1:], end], subtitles
 
 
-def write_details(folder, info, chapters, subtitles):
+def write_details(folder, info, marks, subtitles):
     """Write what the plain MPEG reader does not know as files that FFmpeg can read."""
     lines = [";FFMETADATA1"]
-    for begin, end in itertools.pairwise(chapters):
+    for begin, end in itertools.pairwise(mark - marks[0] for mark in marks):
         lines += ["[CHAPTER]", "TIMEBASE=1/90000", f"START={begin}", f"END={end}"]
     (folder / "chapters.txt").write_text("\n".join(lines))
 
@@ -177,7 +177,8 @@ def write_details(folder, info, chapters, subtitles):
         for track in tracks:
             cues, images = subtitles[track["stream_id"]]
             lines.append(f"id: {track['language']}, index: {track['stream_id'] & 31}")
-            for when, at in cues:
+            for shown, at in cues:
+                when = (shown - marks[0]) // 90
                 clock = f"{when // 3600000:02}:{when // 60000 % 60:02}:{when // 1000 % 60:02}"
                 lines.append(
                     f"timestamp: {clock}:{when % 1000:03}, filepos: {stream.tell() + at:09x}"
@@ -186,7 +187,7 @@ def write_details(folder, info, chapters, subtitles):
     (folder / "title.idx").write_text("\n".join(lines))
 
 
-def dvd_command(folder, partial, info):
+def dvd_command(folder, partial, info, begin):
     """Build the MKV from the copied title.
 
     FFmpeg's DVD reader drops an AC-3 frame every few seconds. Its plain MPEG reader does not.
@@ -194,8 +195,9 @@ def dvd_command(folder, partial, info):
     command = ["ffmpeg", "-nostdin", "-v", "error"]
     # FFmpeg would take a long silence for a clock jump and move the whole file. Not every
     # disc gives each picture a time. Some tracks start late, so look further than 5 MB.
-    command += ["-copyts", "-itsoffset", "-1", "-fflags", "+genpts", "-probesize", "200M"]
-    command += ["-analyzeduration", "1G", "-f", "mpeg", "-i", str(folder / "title.vob")]
+    command += ["-copyts", "-itsoffset", f"{-begin / SECOND:.6f}", "-fflags", "+genpts"]
+    command += ["-probesize", "200M", "-analyzeduration", "1G"]
+    command += ["-f", "mpeg", "-i", str(folder / "title.vob")]
     command += ["-f", "ffmetadata", "-i", str(folder / "chapters.txt")]
     subtitles = [t for t in info["tracks"] if t["type"] == "subtitles"]
     if subtitles:
@@ -257,9 +259,9 @@ def convert(playlist, output, info, heartbeat):
     try:
         if is_dvd(playlist):
             scratch.mkdir()
-            details = copy_title(playlist, scratch / "title.vob", heartbeat)
-            write_details(scratch, info, *details)
-            command = dvd_command(scratch, partial, info)
+            marks, subtitles = copy_title(playlist, scratch / "title.vob", heartbeat)
+            write_details(scratch, info, marks, subtitles)
+            command = dvd_command(scratch, partial, info, marks[0])
         text = run(command, heartbeat)
         validate(playlist, partial, info, heartbeat)
         # Flush the validated file before publishing its final name.

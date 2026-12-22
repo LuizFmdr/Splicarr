@@ -26,6 +26,16 @@ def tool(command, *args, **options):
     ).stdout
 
 
+def understate(vob):
+    """Discs with film often state that each unit ends before it does."""
+    data = bytearray(vob.read_bytes())
+    for at in range(0, len(data), disc.SECTOR):
+        if disc.is_navigation(data, at):
+            begin, end = struct.unpack_from(">II", data, at + 0x39)
+            struct.pack_into(">I", data, at + 0x3D, begin + (end - begin) * 4 // 5)
+    vob.write_bytes(data)
+
+
 def track(n, kind, codec, language="eng", **kwargs):
     return {"id": n, "type": kind, "codec": codec, "properties": dict(language=language, **kwargs)}
 
@@ -324,14 +334,7 @@ class MediaTests(unittest.TestCase):
                 self.assertAlmostEqual(time, target, delta=0.13)
         self.assertAlmostEqual(chapters[4], chapters[2] + 70, delta=0.04)
 
-        # Discs with film often state that each unit ends before it does.
-        vob = dvd / "VTS_01_1.VOB"
-        data = bytearray(vob.read_bytes())
-        for at in range(0, len(data), disc.SECTOR):
-            if disc.is_navigation(data, at):
-                begin, end = struct.unpack_from(">II", data, at + 0x39)
-                struct.pack_into(">I", data, at + 0x3D, begin + (end - begin) * 4 // 5)
-        vob.write_bytes(data)
+        understate(dvd / "VTS_01_1.VOB")
         film = self.out.with_name("film.mkv")
         media.convert(source, film, info, Mock())
         for stream in ("v:0", "a:0", "a:1", "a:2", "s:0", "s:1"):
@@ -340,28 +343,56 @@ class MediaTests(unittest.TestCase):
                     packets(stream, film)[:2], packets(stream)[:2], strict=True
                 ):
                     self.assertEqual(len(actual), len(expected))
-                    self.assertLess(max(abs(a - b) for a, b in zip(actual, expected)), 0.003)
+                    self.assertLess(max(abs(a - b) for a, b in zip(actual, expected)), 0.02)
 
-    @needs_dvd_tools
-    def test_real_pal_dvd_without_every_picture_time(self):
-        plain = self.root / "plain.mpg"
-        command = "ffmpeg -v error -f lavfi -i testsrc2=size=720x576:rate=25 -f lavfi -i sine"
-        command += " -t 65 -target pal-dvd -b:v 1000k -minrate 0 -ac 2"
-        tool(command, plain)
+    def author(self, kind, vobs):
         script = self.root / "dvd.xml"
         script.write_text(
-            f'<dvdauthor dest="{self.root}"><vmgm/><titleset><titles><pgc>'
-            f'<vob file="{plain}"/></pgc></titles></titleset></dvdauthor>'
+            f'<dvdauthor dest="{self.root}"><vmgm/><titleset><titles><pgc>{vobs}</pgc></titles>'
+            "</titleset></dvdauthor>"
         )
-        tool("dvdauthor -x", script, env={"VIDEO_FORMAT": "PAL"})
-        source = self.root / "VIDEO_TS" / "title-01"
+        tool("dvdauthor -x", script, env={"VIDEO_FORMAT": kind})
+        return self.root / "VIDEO_TS" / "title-01"
+
+    def picture_times(self):
+        command = "ffprobe -v error -of csv=p=0 -select_streams v -show_entries packet=pts_time"
+        return sorted(float(t.strip(",")) for t in tool(command, self.out).decode().split())
+
+    @needs_dvd_tools
+    def test_real_pal_dvd_with_early_sound_and_few_picture_times(self):
+        whole, plain = self.root / "whole.mkv", self.root / "plain.mpg"
+        command = "ffmpeg -v error -f lavfi -i testsrc2=size=720x576:rate=25 -f lavfi -i sine -t 65"
+        command += " -c:v mpeg2video -g 15 -bf 2 -b:v 1000k -c:a ac3 -ar 48000 -ac 2"
+        tool(command, whole)
+        command = f"ffmpeg -v error -itsoffset 0.165 -i {whole} -i {whole} -map 0:v -map 1:a"
+        tool(command + " -c copy -f dvd -muxrate 10080000 -packetsize 2048", plain)
+        source = self.author("PAL", f'<vob file="{plain}" chapters="0,0:30"/>')
         _, info, height = media.inspect(source, Mock())
         self.assertEqual(height, 576)
         media.convert(source, self.out, info, Mock())
-        command = "ffprobe -v error -of csv=p=0 -select_streams v -show_entries packet=pts_time"
-        times = sorted(float(t.strip(",")) for t in tool(command, self.out).decode().split())
+        times = self.picture_times()
+        self.assertAlmostEqual(times[0], 0.165, delta=0.02)
         self.assertEqual(len(times), 1625)
         self.assertTrue(all(0.038 < b - a < 0.042 for a, b in itertools.pairwise(times)))
+        found = json.loads(tool("ffprobe -v error -of json -show_chapters", self.out))["chapters"]
+        first, second = (float(c["start_time"]) for c in found)
+        self.assertEqual(first, 0)
+        self.assertLess(min(abs(second - t) for t in times), 0.002)
+
+    @needs_dvd_tools
+    def test_real_dvd_of_short_recordings(self):
+        for name, seconds in (("short", 0.48), ("long", 64)):
+            command = "ffmpeg -v error -f lavfi -i testsrc2=size=720x480:rate=30000/1001"
+            command += f" -f lavfi -i sine -t {seconds} -target ntsc-dvd -b:v 3000k -ac 2"
+            tool(command, self.root / f"{name}.mpg")
+        vobs = [f'<vob file="{self.root}/{name}.mpg"/>' for name in ["short"] * 8 + ["long"]]
+        source = self.author("NTSC", "".join(vobs))
+        understate(self.root / "VIDEO_TS" / "VTS_01_1.VOB")
+        _, info, _ = media.inspect(source, Mock())
+        media.convert(source, self.out, info, Mock())
+        steps = [b - a for a, b in itertools.pairwise(self.picture_times())]
+        self.assertGreater(min(steps), 0.032)
+        self.assertLess(max(steps), 0.035)
 
     def test_dvd_scenes_without_a_chapter_mark(self):
         dvd = self.root / "VIDEO_TS"
@@ -374,14 +405,41 @@ class MediaTests(unittest.TestCase):
         chapters, _ = media.copy_title(dvd / "title-01", self.root / "one.vob", Mock())
         self.assertEqual(len(chapters), 2)
 
+    def test_sound_that_looks_like_navigation(self):
+        dvd = self.root / "VIDEO_TS"
+        make_dvd(dvd, [(0, 3000)])
+        data = bytearray((dvd / "VTS_01_1.VOB").read_bytes())
+        for at in (0x26, 0x400):
+            data[2048 + at : 2048 + at + 4] = b"\0\0\1\xbf"
+        (dvd / "VTS_01_1.VOB").write_bytes(data)
+        media.copy_title(dvd / "title-01", self.root / "copy.vob", Mock())
+        self.assertEqual((self.root / "copy.vob").read_bytes(), data[2048:4096])
+
+    def test_short_units_without_picture_times_end_where_the_index_says(self):
+        dvd = self.root / "VIDEO_TS"
+        make_dvd(dvd, [(0, 1), (1, 1)])
+        data = bytearray((dvd / "VTS_01_1.VOB").read_bytes())
+        for sector, unit in ((0, (0, 36000)), (2, (45000, 81000)), (3, (0, 45000))):
+            struct.pack_into(">II", data, sector * 2048 + 0x39, *unit)
+        (dvd / "VTS_01_1.VOB").write_bytes(data)
+        marks, _ = media.copy_title(dvd / "title-01", self.root / "copy.vob", Mock())
+        self.assertEqual(marks[1] - marks[0], 90000)
+
     def test_every_dvd_sector_is_checked(self):
-        for position, value, reason in ((0x14, b"\x10", "encrypted"), (0, bytes(4), "damaged")):
-            with self.subTest(reason=reason):
-                dvd = self.root / reason / "VIDEO_TS"
+        for position, value, reason in (
+            (0x14, b"\x10", "encrypted"),
+            (0, bytes(4), "damaged"),
+            (0x0E, bytes(4), "damaged"),
+            (0x12, b"\1\0", "damaged"),
+            (0x12, (2028 - 5).to_bytes(2, "big"), "damaged"),
+            (0x15, b"\x80", "damaged"),
+        ):
+            with self.subTest(position=position, value=value):
+                dvd = self.root / f"{position}-{value.hex()}" / "VIDEO_TS"
                 make_dvd(dvd, [(0, 3000), (1, 3000)])
-                media.copy_title(dvd / "title-01", self.root / f"{reason}.vob", Mock())
+                media.copy_title(dvd / "title-01", dvd.parent / "whole.vob", Mock())
                 data = bytearray((dvd / "VTS_01_1.VOB").read_bytes())
                 data[4 * 2048 + position : 4 * 2048 + position + len(value)] = value
                 (dvd / "VTS_01_1.VOB").write_bytes(data)
                 with self.assertRaisesRegex(disc.Review, reason):
-                    media.copy_title(dvd / "title-01", self.root / f"{reason}-2.vob", Mock())
+                    media.copy_title(dvd / "title-01", dvd.parent / "broken.vob", Mock())

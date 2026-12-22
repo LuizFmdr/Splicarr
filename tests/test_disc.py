@@ -198,6 +198,12 @@ class DvdTests(unittest.TestCase):
             disc.episodes(self.dvd, 20), [self.dvd / "title-02", self.dvd / "title-03"]
         )
 
+    def test_logos_of_exactly_one_minute(self):
+        a, b, c, d, e = (
+            (n, 0, ticks) for n, ticks in enumerate((10**7, 2340000, 201600, 158400, 10**7))
+        )
+        self.assertEqual(len(disc.divide((a, b, c, d, e), [(a,), (a, b), (e,)])), 2)
+
     def test_titles_that_cannot_be_copied_whole(self):
         for name, offset, value, reason in [
             ("VIDEO_TS.IFO", 2048 + 8 + 1, b"\2", "multi-angle"),
@@ -206,8 +212,11 @@ class DvdTests(unittest.TestCase):
             ("VTS_01_0.IFO", 4096 + 16 + 0xA2, b"\1", "shuffled"),
             ("VTS_01_0.IFO", 4096 + 16 + 0xEC, b"\4", "interleaved"),
             ("VTS_01_0.IFO", 4096 + 16 + 0xEC, b"\x50", "interleaved"),
+            ("VTS_01_0.IFO", 4096 + 16 + 0xEC + 2, b"\1", "pauses"),
             ("VTS_01_0.IFO", 4096 + 16 + 0xEC + 3, b"\1", "commands"),
             ("VTS_01_0.IFO", 4096 + 16 + 0xEC + 6, b"\x2b", "invalid DVD time"),
+            ("VTS_01_0.IFO", 4096 + 16 + 0xEC + 6, b"\x60", "invalid DVD time"),
+            ("VTS_01_0.IFO", 4096 + 16 + 0xEC + 7, b"\x65", "invalid DVD time"),
             ("VIDEO_TS.IFO", 0, b"x", "invalid DVD index"),
             ("VTS_01_0.IFO", 0xCC, b"\xff", "truncated DVD index"),
         ]:
@@ -217,10 +226,29 @@ class DvdTests(unittest.TestCase):
                 with self.assertRaisesRegex(disc.Review, reason):
                     disc.movie(self.dvd, 100)
 
-        # A pause or a command after the last scene leaves nothing out.
+    def test_commands_before_the_title(self):
+        table = 4096 + 16 + 0x400
+        for command, jumps in (
+            ("2007000000000002", True),
+            ("7107000200010002", True),
+            ("20a5000100030002", False),
+            ("51000000c0000000", False),
+            ("00b1000100030003", False),
+        ):
+            make_dvd(self.dvd, [(0, 3000), (1, 3000)])
+            self.patch("VTS_01_0.IFO", 4096 + 16 + 0xE4, b"\4\0")
+            self.patch("VTS_01_0.IFO", table + 1, b"\1")
+            self.patch("VTS_01_0.IFO", table + 8, bytes.fromhex(command))
+            if jumps:
+                with self.assertRaisesRegex(disc.Review, "jump"):
+                    disc.movie(self.dvd, 100)
+            else:
+                self.assertEqual(disc.movie(self.dvd, 100), self.dvd / "title-01")
+
+    def test_pause_or_command_after_the_last_scene(self):
         make_dvd(self.dvd, [(0, 3000), (1, 3000)])
         self.patch("VTS_01_0.IFO", 4096 + 16 + 0xA3, b"\1")
-        self.patch("VTS_01_0.IFO", 4096 + 16 + 0xEC + 24 + 3, b"\1")
+        self.patch("VTS_01_0.IFO", 4096 + 16 + 0xEC + 24 + 2, b"\1\1")
         self.assertEqual(disc.movie(self.dvd, 100), self.dvd / "title-01")
 
     def test_titles_with_the_same_scenes_and_other_tracks_are_distinct(self):
@@ -328,11 +356,13 @@ def make_dvd(folder, *titles, ntsc=False):
     for sector in range(len(vob) // 2048):
         at = sector * 2048
         vob[at : at + 4] = b"\0\0\1\xba"
-        if sector % 3 == 1:
-            vob[at + 0x0E : at + 0x12] = b"\0\0\1\xe0"
-            vob[at + 0x14] = 0x80
-        else:
-            vob[at + 0x26 : at + 0x2A] = b"\0\0\1\xbf"
+        # Kind and size of each packet: one of video, or the three of a navigation pack.
+        parts = [(0xE0, 2028)] if sector % 3 == 1 else [(0xBB, 18), (0xBF, 980), (0xBF, 1018)]
+        place = at + 14
+        for kind, size in parts:
+            vob[place : place + 6] = b"\0\0\1" + bytes([kind]) + size.to_bytes(2, "big")
+            place += 6 + size
+        if sector % 3 != 1:
             put(vob, at + 0x2D, sector, 4)
     (folder / "VTS_01_1.VOB").write_bytes(vob)
 

@@ -109,6 +109,8 @@ def dvd_ticks(time):
     digits, rate = f"{time & 0xFFFFFF3F:08x}", time >> 6 & 3
     require(digits.isdecimal() and rate in (1, 3), "invalid DVD time")
     hours, minutes, seconds, frames = (int(digits[i : i + 2]) for i in range(0, 8, 2))
+    valid = minutes < 60 and seconds < 60 and frames < (25 if rate == 1 else 30)
+    require(valid, "invalid DVD time")
     seconds += hours * 3600 + minutes * 60
     return (seconds * 25 + frames) * 1800 if rate == 1 else (seconds * 30 + frames) * 3003 // 2
 
@@ -144,6 +146,16 @@ def read_title(playlist):
     chain = ifo(0xCC, 4) * SECTOR
     chain += ifo(chain + 8 * chains.pop() + 4, 4)
     require(ifo(chain + 0xA2, 1) == 0, "shuffled title")
+    commands = chain + ifo(chain + 0xE4)
+    for i in range(ifo(commands) if commands > chain else 0):
+        command = ifo(commands + 8 + 8 * i, 8)
+        # Many titles jump on a condition, such as a chapter chosen in a menu. Without a
+        # condition, playing always skips something.
+        kind, compares, action = command >> 61, command >> 52 & 7, command >> 48 & 15
+        if kind == 0 and action:
+            break
+        jumps = kind <= 3 and not compares and action > 1
+        require(not jumps, "title that starts with a jump")
     programs = chain + ifo(chain + 0xE6) - 1
     starts = {ifo(programs + program, 1) for _, program in chapters}
     count = ifo(chain + 3, 1)
@@ -153,8 +165,8 @@ def read_title(playlist):
         flags = ifo(at, 1)
         # These cells also hold sectors of another version of the scene.
         require(not flags & 0xF4, "interleaved title")
-        # A command can jump to another cell. After the last cell nothing is left to skip.
-        require(n == count or not ifo(at + 3, 1), "title with commands between scenes")
+        # A pause would be lost and a command can jump. After the last cell neither matters.
+        require(n == count or not ifo(at + 2), "title with pauses or commands between scenes")
         cells.append(
             Cell(
                 first=ifo(at + 8, 4),
@@ -266,13 +278,13 @@ def divide(cuts, singles):
     @cache
     def ways(at):
         found, skipped = set(), 0
-        while skipped <= 60 and at < len(cuts):
+        while skipped <= 60 * 45000 and at < len(cuts):
             for title in singles:
                 if cuts[at : at + len(title)] == title:
                     found |= {(title, *rest) for rest in ways(at + len(title))}
-            skipped += length(cuts[at : at + 1])
+            skipped += cuts[at][2] - cuts[at][1]
             at += 1
-        if skipped <= 60:
+        if skipped <= 60 * 45000:
             found.add(())
         return sorted(found, key=len)[-2:]
 
@@ -405,14 +417,29 @@ def title_reader(playlist, title_set):
 
 
 def is_navigation(data, at):
-    return data[at + 0x26 : at + 0x2A] == b"\0\0\1\xbf"
+    parts = ((0x0E, b"\0\0\1\xbb"), (0x26, b"\0\0\1\xbf"), (0x400, b"\0\0\1\xbf"))
+    return all(data[at + i : at + i + 4] == start for i, start in parts)
 
 
-def check_sector(data, at):
+def packets(data, at):
+    """Yield the kind and position of the audio, video and subtitle packets in a DVD sector.
+
+    Reject the sector if its packets do not fill it exactly or are encrypted.
+    """
+    end = at + SECTOR
     require(data[at : at + 4] == b"\0\0\1\xba", "damaged DVD")
-    stream = data[at + 0x11]
-    audio_video = stream == 0xBD or 0xC0 <= stream <= 0xEF
-    require(not (audio_video and data[at + 0x14] & 0x30), "encrypted DVD")
+    at += 14
+    while at + 6 <= end:
+        kind, size = data[at + 3], int.from_bytes(data[at + 4 : at + 6], "big")
+        require(data[at : at + 3] == b"\0\0\1", "damaged DVD")
+        if kind == 0xBD or 0xC0 <= kind <= 0xEF:
+            require(3 < size <= end - at - 6, "damaged DVD")
+            require(not data[at + 6] & 0x30, "encrypted DVD")
+            times = {0: 0, 2: 5, 3: 10}.get(data[at + 7] >> 6, size)
+            require(times <= data[at + 8] < size - 3, "damaged DVD")
+            yield kind, at
+        at += 6 + size
+    require(at == end, "damaged DVD")
 
 
 def check_title(playlist):
@@ -427,12 +454,11 @@ def check_title(playlist):
         # Navigation packs record their own address, so a missing or shifted part shows.
         for sector in (cell.first, cell.last_unit):
             pack = read(sector, 1)
-            check_sector(pack, 0)
             require(
                 is_navigation(pack, 0) and int.from_bytes(pack[0x2D:0x31], "big") == sector,
                 f"damaged title set {title_set}",
             )
         sample = read(cell.first, min(cell.last - cell.first + 1, 128))
         for at in range(0, len(sample), SECTOR):
-            check_sector(sample, at)
+            list(packets(sample, at))
     return sum(cell.last - cell.first + 1 for cell in cells) * SECTOR
