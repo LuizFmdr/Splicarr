@@ -316,6 +316,20 @@ td small {
   text-overflow: ellipsis;
   overflow: hidden;
 }
+/* Episodes of a show share the start of their names, so these wrap instead of being cut. */
+.files .title {
+  max-width: 0;
+}
+.files .title button,
+.files .title small {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.files .title small {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
 td.actions {
   text-align: right;
 }

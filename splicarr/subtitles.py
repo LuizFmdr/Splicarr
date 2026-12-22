@@ -13,7 +13,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
-from contextlib import closing
+from contextlib import closing, contextmanager
 from itertools import pairwise
 from pathlib import Path
 
@@ -628,13 +628,25 @@ def checker(cfg, state, grace=0):
     return Checker(state, cfg.fix, bazarr, cfg.whisper_url, grace)
 
 
+@contextmanager
+def alone(state, folder, flags=fcntl.LOCK_EX):
+    """Keep a check and an undo out of the same folder."""
+    # shortcut: one empty file stays per folder, prune if that adds up.
+    file = state / "locks" / hashlib.sha256(str(folder).encode()).hexdigest()[:32]
+    file.parent.mkdir(exist_ok=True)
+    with file.open("a") as lock:
+        fcntl.flock(lock, flags)
+        yield
+
+
 def scan(work, folders):
     """Check folders one at a time. Yields whether each one could be processed."""
     for folder in folders:
         try:
             with (work.state / "subtitles.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                work.folder(folder)
+                with alone(work.state, folder):
+                    work.folder(folder)
             yield True
         except Exception as error:  # noqa: BLE001 - one bad folder must not stop the others
             print("subtitle check failed", json.dumps(str(folder)), type(error).__name__, error)
@@ -669,6 +681,72 @@ def watch(cfg, state):
         except (OSError, sqlite3.Error) as error:
             print("subtitle scan failed", type(error).__name__, flush=True)
             time.sleep(RESCAN)
+
+
+def results(cfg, state):
+    """What the web interface shows. Fine files are only counted, a library can hold thousands."""
+    found = {"on": cfg is not None, "ok": 0, "files": []}
+    file = state / "subtitles.db"
+    if not file.exists():
+        return found
+    writable = [
+        root
+        for root in (cfg.library if cfg and cfg.fix else ())
+        if not os.statvfs(root).f_flag & os.ST_RDONLY
+    ]
+    with closing(sqlite3.connect(file)) as db:
+        rows = db.execute(
+            "SELECT path, stamp, status, detail, downloads, checked FROM subtitles"
+            " WHERE status != 'ok'"
+        )
+        for name, mark, status, detail, downloads, checked in rows:
+            found["files"].append(
+                {
+                    "path": name,
+                    "revision": mark,
+                    "status": status,
+                    "detail": detail,
+                    "checked": checked,
+                    # After a download the kept original is the file that was judged wrong.
+                    "undo": status == "fixed"
+                    and not downloads
+                    and any(Path(name).is_relative_to(root) for root in writable),
+                }
+            )
+        query = "SELECT count(*) FROM subtitles WHERE status = 'ok'"
+        found["ok"] = db.execute(query).fetchone()[0]
+    return found
+
+
+def undo(cfg, state, name, revision):
+    """Put the original of a repaired file back. The next checks leave it alone."""
+    row = next(
+        (
+            f
+            for f in results(cfg, state)["files"]
+            if f["undo"] and f["path"] == name and f["revision"] == revision
+        ),
+        None,
+    )
+    if not row:
+        raise ValueError("This repair cannot be undone any more. Refresh to check its status.")
+    sub = Path(row["path"])
+    work = Checker(state, cfg.fix)
+    try:
+        with closing(work.db), alone(state, sub.parent, fcntl.LOCK_EX | fcntl.LOCK_NB):
+            video = pairs(sub.parent)[1].get(sub) if sub.exists() else None
+            if not video:
+                raise ValueError("The subtitle or its video is gone. Nothing was changed.")
+            if work.stamp(video, sub) != revision:
+                raise ValueError("The file changed after the repair. Nothing was changed.")
+            if not work.backup(sub).exists():
+                raise ValueError("The original of this file was not kept. Nothing was changed.")
+            work.replace(sub, work.original(sub))
+            work.record(video, sub, "restored", "original put back, left alone")
+    except BlockingIOError:
+        raise ValueError("Splicarr is checking this folder now. Try again later.") from None
+    except OSError:
+        raise ValueError("Could not write the file. Check permissions and free space.") from None
 
 
 def report(state):
