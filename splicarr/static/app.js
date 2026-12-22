@@ -229,7 +229,7 @@ function picker(j) {
           '"><option value="">Not selected</option>' +
           playlists
             .map((p) => {
-              const [disc, file] = p.playlist.split("/BDMV/PLAYLIST/");
+              const [disc, file] = p.playlist.split(/\/BDMV\/PLAYLIST\/|\/VIDEO_TS\//);
               return (
                 '<option value="' +
                 esc(p.playlist) +
@@ -440,7 +440,7 @@ function rows() {
           ? "Plans to approve, ambiguous matches and import issues will appear here."
           : page === "history"
             ? "Completed live jobs will appear here."
-            : "Blu-ray downloads in your connected apps appear here while they download.";
+            : "Blu-ray and DVD downloads in your connected apps appear here while they download.";
     content.innerHTML =
       heading +
       '<div class="empty">' +

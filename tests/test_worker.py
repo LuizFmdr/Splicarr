@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from dataclasses import replace
@@ -9,7 +10,7 @@ from unittest.mock import Mock, patch
 from splicarr import web, worker
 from splicarr.arr import Arr
 from splicarr.config import settings
-from tests.test_disc import make_clip, make_pl
+from tests.test_disc import make_clip, make_dvd, make_pl
 
 
 class WorkerTests(unittest.TestCase):
@@ -209,6 +210,27 @@ class WorkerTests(unittest.TestCase):
         self.start()
         (job,) = web.jobs(self.cfg)
         self.assertEqual((job["status"], job["reason"]), ("waiting", "low staging space"))
+
+    def test_dvd_is_matched_named_and_imported_as_a_dvd_remux(self):
+        shutil.rmtree(self.bd)
+        dvd = self.bd.with_name("VIDEO_TS")
+        make_dvd(dvd, [(0, 3000), (1, 3000)], [(2, 600)])
+        source = {"quality": {"name": "DVD-R"}}
+        api = self.app.api.side_effect
+        self.app.api.side_effect = lambda endpoint, *args, **params: (
+            [source] if endpoint == "qualitydefinition" else api(endpoint, *args, **params)
+        )
+        with patch.object(worker.media, "inspect", return_value=(6 * 2048, self.info, 480)):
+            self.start()
+            self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertEqual(self.job()["items"][0]["playlist"], str(dvd / "title-01"))
+        file = self.posts[0]["files"][0]
+        self.assertTrue(file["path"].endswith("/Feature (2001) - 480p DVD REMUX.mkv"))
+        self.assertEqual(file["quality"]["quality"], source["quality"])
+        self.tv.api = Mock(return_value=[{"quality": {"name": "DVD"}}])
+        body = self.tv.payload({"target": 2, "episode": 1}, "sample", Path("/a/b.mkv"), 576, [])
+        self.assertEqual(body["files"][0]["quality"]["quality"], {"name": "DVD"})
 
     def test_ambiguous_and_existing(self):
         make_pl(self.bd, 2, (2, 5999))

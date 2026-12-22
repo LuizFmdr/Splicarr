@@ -8,7 +8,7 @@
   <TemplateURL>https://raw.githubusercontent.com/LuizFmdr/Splicarr/main/templates/splicarr.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/LuizFmdr/Splicarr/main/icon.svg</Icon>
   <Beta>true</Beta>
-  <Overview>Turn unencrypted Blu-ray folders from completed Sonarr or Radarr queues into MKVs without re-encoding. Starts in dry run. Create the private web password file before starting. Sign in as admin, then add Sonarr or Radarr under Settings / Connect. Use on a trusted network behind HTTPS.</Overview>
+  <Overview>Turn unencrypted Blu-ray and DVD folders from completed Sonarr or Radarr queues into MKVs without quality loss. Starts in dry run. Create the private web password file before starting. Sign in as admin, then add Sonarr or Radarr under Settings / Connect. Use on a trusted network behind HTTPS.</Overview>
   <Category>MediaApp:Video Tools:</Category>
   <WebUI>http://[IP]:[PORT:8790]/</WebUI>
   <Network>bridge</Network>

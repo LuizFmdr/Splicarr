@@ -1,3 +1,4 @@
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -126,6 +127,175 @@ class Tests(unittest.TestCase):
             disc.numbering([other], 2, self.root)
         with self.assertRaises(disc.Review):
             disc.numbering([self.bd], 3, self.root)
+
+
+class DvdTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "download"
+        self.dvd = self.root / "Title_S2_D1" / "VIDEO_TS"
+
+    def patch(self, name, offset, value):
+        data = bytearray((self.dvd / name).read_bytes())
+        data[offset : offset + len(value)] = value
+        (self.dvd / name).write_bytes(data)
+
+    def test_discover(self):
+        make_dvd(self.dvd, [(0, 600)])
+        self.assertEqual(disc.discover(self.root), [self.dvd])
+        bluray = self.root / "Film" / "BDMV"
+        make_pl(bluray, 1, (1, 600))
+        self.assertEqual(disc.discover(self.root), [bluray])
+        shutil.rmtree(bluray.parent)
+        link = self.root / "extra"
+        link.symlink_to("/")
+        with self.assertRaisesRegex(disc.Review, "symlink"):
+            disc.discover(self.root)
+        link.unlink()
+        (self.dvd / "VIDEO_TS.IFO").unlink()
+        with self.assertRaisesRegex(disc.Review, "incomplete VIDEO_TS"):
+            disc.discover(self.root)
+
+    def test_movie_is_the_one_distinct_cut_near_the_runtime(self):
+        make_dvd(self.dvd, [(0, 3000), (1, 2900)], [(2, 90)], [(0, 3000), (1, 2900)])
+        film = disc.movie(self.dvd, 100)
+        self.assertEqual(film, self.dvd / "title-01")
+        self.assertEqual(disc.check_source(film), 6 * 2048)
+        found = disc.choices([{"name": "Film"}], [self.dvd], 100)["playlists"]
+        self.assertEqual(
+            [(Path(c["playlist"]).name, c["seconds"], c["clips"]) for c in found],
+            [("title-01", 5900, 2), ("title-02", 90, 1)],
+        )
+
+    def test_ntsc_time_runs_slower_than_the_clock(self):
+        make_dvd(self.dvd, [(0, 3600)], ntsc=True)
+        self.assertAlmostEqual(disc.length(disc.parse(self.dvd / "title-01")), 3603.6)
+
+    def test_episodes_span_several_cells(self):
+        first, second = [(1, 20), (2, 1380)], [(3, 700), (4, 690)]
+        make_dvd(self.dvd, [(0, 10), *first, *second, (5, 30)], second, first, [(6, 300)])
+        catalog = [{"seasonNumber": 2, "episodeNumber": i, "id": 100 + i} for i in (1, 2)]
+        self.assertEqual(
+            disc.season_map([self.dvd], catalog, 2, 24, self.dvd.parent),
+            {101: self.dvd / "title-03", 102: self.dvd / "title-02"},
+        )
+        make_dvd(self.dvd, first, second)
+        with self.assertRaisesRegex(disc.Review, "play-all"):
+            disc.episodes(self.dvd, 24)
+        # The first chapter alone and both chapters together could each be the episode.
+        make_dvd(self.dvd, [(1, 1300), (2, 100), (3, 1390)], [(1, 1300)], [(1, 1300), (2, 100)])
+        with self.assertRaisesRegex(disc.Review, "play-all"):
+            disc.episodes(self.dvd, 24)
+
+    def test_titles_that_cannot_be_copied_whole(self):
+        for name, offset, value, reason in [
+            ("VIDEO_TS.IFO", 2048 + 8 + 1, b"\2", "multi-angle"),
+            ("VTS_01_0.IFO", 2048 + 12 + 2, b"\0\2", "program chain"),
+            ("VTS_01_0.IFO", 2048 + 12 + 4, b"\0\2", "program chain"),
+            ("VTS_01_0.IFO", 4096 + 16 + 0xA3, b"\1", "shuffled"),
+            ("VIDEO_TS.IFO", 0, b"x", "invalid DVD index"),
+            ("VTS_01_0.IFO", 0xCC, b"\xff", "truncated DVD index"),
+        ]:
+            with self.subTest(reason=reason, offset=offset):
+                make_dvd(self.dvd, [(0, 3000), (1, 3000)])
+                self.patch(name, offset, value)
+                with self.assertRaisesRegex(disc.Review, reason):
+                    disc.movie(self.dvd, 100)
+
+    def test_choices_skip_titles_that_cannot_be_copied_whole(self):
+        make_dvd(self.dvd, [(0, 3000)], [(1, 2000)])
+        self.patch("VIDEO_TS.IFO", 2048 + 8 + 1, b"\2")
+        found = disc.choices([{"name": "Film"}], [self.dvd])["playlists"]
+        self.assertEqual([c["playlist"] for c in found], [str(self.dvd / "title-02")])
+
+    def test_reject_damaged_or_encrypted_media(self):
+        title = self.dvd / "title-01"
+        vob = self.dvd / "VTS_01_1.VOB"
+        make_dvd(self.dvd, [(0, 3000), (1, 3000)])
+        data = vob.read_bytes()
+
+        # Titles continue in the next file, and a file can end inside a cell.
+        vob.write_bytes(data[: 4 * 2048])
+        with self.assertRaisesRegex(disc.Review, "incomplete"):
+            disc.check_source(title)
+        (self.dvd / "VTS_01_2.VOB").write_bytes(data[4 * 2048 :])
+        self.assertEqual(disc.check_source(title), 6 * 2048)
+        vob.write_bytes(data[: 3 * 2048])
+        (self.dvd / "VTS_01_2.VOB").write_bytes(data[4 * 2048 :] + bytes(2048))
+        with self.assertRaisesRegex(disc.Review, "damaged"):
+            disc.check_source(title)
+
+        (self.dvd / "VTS_01_2.VOB").unlink()
+        vob.write_bytes(data)
+        self.patch(vob.name, 4 * 2048 + 0x14, b"\x10")
+        with self.assertRaisesRegex(disc.Review, "encrypted"):
+            disc.check_source(title)
+
+    def test_disc_names(self):
+        def number(*names):
+            discs = [self.root / name / "VIDEO_TS" for name in names]
+            return sorted(disc.numbering(discs, 2, self.root)[2])
+
+        self.assertEqual(number("Show S02 DVD1", "Show S02 DVD 02"), [1, 2])
+        self.assertEqual(number("Show S02 DVD5"), [1])
+        self.assertEqual(number("Show S02 DVD9 D1", "Show S02 DVD9 D2"), [1, 2])
+        with self.assertRaisesRegex(disc.Review, "missing disc number"):
+            number("Show S02 DVD4", "Show S02 DVD5")
+
+
+def make_dvd(folder, *titles, ntsc=False):
+    """Write one title set. Titles list (cell, seconds). Each cell has three sectors."""
+    folder.mkdir(parents=True, exist_ok=True)
+
+    def put(data, offset, value, size):
+        data[offset : offset + size] = value.to_bytes(size, "big")
+
+    index = bytearray(2 * 2048)
+    index[:12] = b"DVDVIDEO-VMG"
+    put(index, 0xC4, 1, 4)
+    put(index, 2048, len(titles), 2)
+    ifo = bytearray((3 + len(titles)) * 2048)
+    ifo[:12] = b"DVDVIDEO-VTS"
+    put(ifo, 0xC8, 1, 4)
+    put(ifo, 0xCC, 2, 4)
+    marks = 8 + 4 * len(titles)
+    for n, cells in enumerate(titles):
+        entry = 2048 + 8 + 12 * n
+        put(index, entry + 1, 1, 1)
+        put(index, entry + 2, len(cells), 2)
+        put(index, entry + 6, 1, 1)
+        put(index, entry + 7, n + 1, 1)
+        put(ifo, 2048 + 8 + 4 * n, marks, 4)
+        chain = n * 2048 + 8 + 8 * len(titles)
+        put(ifo, 4096 + 8 + 8 * n + 4, chain, 4)
+        put(ifo, 4096 + chain + 3, len(cells), 1)
+        put(ifo, 4096 + chain + 0xE8, 0xEC, 2)
+        for i, (cell, seconds) in enumerate(cells):
+            put(ifo, 2048 + marks, n + 1, 2)
+            put(ifo, 2048 + marks + 2, i + 1, 2)
+            marks += 4
+            at = 4096 + chain + 0xEC + 24 * i
+            hours, minutes = seconds // 3600, seconds // 60 % 60
+            digits = f"{hours:02}{minutes:02}{seconds % 60:02}{'c0' if ntsc else '40'}"
+            ifo[at + 4 : at + 8] = bytes.fromhex(digits)
+            put(ifo, at + 8, cell * 3, 4)
+            put(ifo, at + 16, cell * 3 + 2, 4)
+            put(ifo, at + 20, cell * 3 + 2, 4)
+    (folder / "VIDEO_TS.IFO").write_bytes(index)
+    (folder / "VTS_01_0.IFO").write_bytes(ifo)
+
+    vob = bytearray((max(cell for cells in titles for cell, _ in cells) + 1) * 3 * 2048)
+    for sector in range(len(vob) // 2048):
+        at = sector * 2048
+        vob[at : at + 4] = b"\0\0\1\xba"
+        if sector % 3 == 1:
+            vob[at + 0x0E : at + 0x12] = b"\0\0\1\xe0"
+            vob[at + 0x14] = 0x80
+        else:
+            vob[at + 0x26 : at + 0x2A] = b"\0\0\1\xbf"
+            put(vob, at + 0x2D, sector, 4)
+    (folder / "VTS_01_1.VOB").write_bytes(vob)
 
 
 def make_clip(bd, ident):

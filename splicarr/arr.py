@@ -218,6 +218,9 @@ class Arr:
 
     def payload(self, item, token, path, height, languages):
         label = f"Bluray-{height}p Remux" if self.tv else f"Remux-{height}p"
+        if height < 720:
+            # Radarr defines DVD-R as the DVD remux. Sonarr has a single DVD quality.
+            label = "DVD" if self.tv else "DVD-R"
         quality = next(
             (q["quality"] for q in self.api("qualitydefinition") if q["quality"]["name"] == label),
             None,

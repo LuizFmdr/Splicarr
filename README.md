@@ -2,9 +2,9 @@
 
 # Splicarr
 
-**From Blu-ray playlists to library-ready MKVs.**
+**From Blu-ray playlists and DVD titles to library-ready MKVs.**
 
-Splicarr (pronounced “splicer”) watches Sonarr and Radarr for completed downloads containing unencrypted Blu-ray folders. It follows the disc playlist, copies the streams into Matroska with MKVToolNix, checks the result and requests a copy import through the matching app.
+Splicarr (pronounced “splicer”) watches Sonarr and Radarr for completed downloads containing unencrypted Blu-ray or DVD folders. It follows the disc playlist, copies the streams into Matroska with MKVToolNix (FFmpeg for DVDs), checks the result and requests a copy import through the matching app.
 
 **Early development. Dry run is on by default.** Build from source for local testing. There is no published container image or Unraid Community Applications listing yet. The [Unraid template](templates/splicarr.xml) references a planned beta image.
 
@@ -16,10 +16,11 @@ cd Splicarr
 ## What qualifies
 
 - Use only material you are entitled to process. Supply an intact `BDMV` tree with `index.bdmv`, `PLAYLIST`, `CLIPINF` and `STREAM`. The worker checks referenced clip sizes against their metadata. ISO images, recognized protection layouts, multi-angle playlists and symlinks inside a disc download go to review. There is no decryption.
+- For a DVD, supply an intact `VIDEO_TS` folder. Splicarr plans whole titles and names them by their number on the disc, for example `VIDEO_TS/title-03`. It checks that every part of the title is present and in place. Encrypted or damaged discs and titles with several angles, interleaved versions or shuffled chapters go to review. A download that also contains a `BDMV` folder uses only the Blu-ray.
 - The queue needs a download ID, a completed status with zero bytes left, a mapped output path and one library match. Splicarr has no download-client credentials. Files outside eligible queues are never picked up. Ordinary video downloads are ignored, including linked files. Completed downloads outside the mapped path are skipped and counted under **System → Status**.
 - A movie needs one disc and one distinct cut within three minutes or 4% of the listed runtime, whichever is greater. Playlists with identical clip IDs and exact in/out times count once. A single TV episode also needs an explicit SxxExx label matching the queue.
-- A season needs contiguous episode metadata, ordered discs (for example `Show S02 D01`, `Show S02 D02`) and one unambiguous play-all sequence per disc. Each episode must also exist as a separate single-clip playlist. Counts must agree. Extra discs, specials and daily series require review. **Disc order can differ from Sonarr order even with a perfect count.** Check the plan against the edition before enabling live mode.
-- Live processing accepts one 1080p or 2160p video stream with audio. It checks track types, language tags, channel counts, chapter count and duration (under two seconds of deviation). A paired AC-3 compatibility stream embedded with TrueHD is omitted. Metadata checks cannot establish episode identity, playback integrity or subtitle timing.
+- A season needs contiguous episode metadata, ordered discs (for example `Show S02 D01`, `Show S02 D02`) and one unambiguous play-all sequence per disc. Each episode must also exist as a separate single-clip playlist, or as a separate title on a DVD. DVD folders can be named `DVD1`, but `DVD5`, `DVD9`, `DVD10`, `DVD14` and `DVD18` are read as disc formats, so use `D05` for a fifth disc. Counts must agree. Extra discs, specials and daily series require review. **Disc order can differ from Sonarr order even with a perfect count.** Check the plan against the edition before enabling live mode.
+- Live processing accepts one 1080p or 2160p video stream with audio. It checks track types, language tags, channel counts, chapter count and duration (under two seconds of deviation). A paired AC-3 compatibility stream embedded with TrueHD is omitted. DVDs need one 480 or 576 line video stream with audio. LPCM audio becomes FLAC, which is lossless, because Matroska cannot hold the DVD form. Audio and subtitle tracks that the disc lists but does not contain are omitted. DVDs import as `DVD` in Sonarr and `DVD-R`, the DVD remux quality, in Radarr. Metadata checks cannot establish episode identity, playback integrity or subtitle timing.
 
 ## First run with the web interface
 
@@ -121,7 +122,7 @@ For continuous monitoring, replace `--rm --name splicarr-check` with `-d --name 
 | `WHISPER_URL` | empty | Optional Wyoming speech-to-text server, for example `tcp://whisper:10300`. |
 | `POLL_SECONDS` | 90 | Time between polls, at least 10 seconds. One worker processes jobs serially. |
 | `GRACE_SECONDS` | 120 | Live delay after first seeing completion, giving native import a chance. |
-| `RESERVE_GIB` | 20 | Extra free space required beyond 115% of the selected clips' total size. |
+| `RESERVE_GIB` | 20 | Extra free space required beyond 115% of the selected clips' total size, or 230% for a DVD title, which is first copied to staging. |
 
 Use POSIX paths. Keep the actual directories separate on the host as well as in the container. Keep completed media stable during inspection. Mount only the necessary download tree. Never share writable job state with another service. API keys grant broad access even during dry run.
 
@@ -138,7 +139,7 @@ docker logs --tail 50 splicarr
 
 - `status` separates the last dry-run snapshot from live jobs. `review` filters both to held jobs and shows reasons, playlist paths and any recorded output or command. Dry-run snapshots refresh each successful preview. Live holds persist until you choose **Retry**. Health checks worker liveness only. Check last successful polls for app connectivity.
 - In **Review**, use **Undo** to withdraw a queued approval, playlist choice or retry while it still says **Not started**. Open the title and select **Update Choice** to change a queued playlist selection. If a release disappears from the preview, its pending decision stays visible and can still be withdrawn. Once the worker takes a decision, Undo cannot cancel the job or stop an import. Withdrawing a decision leaves the usual rules for new live downloads in place.
-- Review the job ID, source and selected order. Inspect the matching app's command history and library before manually importing or cleaning up a held file. If the outcome is uncertain, leave staging intact. **Retry** in the web interface matches the release again. It removes only obsolete MKVs recorded by that job. Before reusing a staged file, Splicarr checks its size, tracks, chapters and duration. Untracked files, including leftover `.partial` files, stay in place for inspection. It sends an import again only when the library has no file and the app reports no manual import queued or running. There is no automatic resubmission after an uncertain import and no force-overwrite switch.
+- Review the job ID, source and selected order. Inspect the matching app's command history and library before manually importing or cleaning up a held file. If the outcome is uncertain, leave staging intact. **Retry** in the web interface matches the release again. It removes only obsolete MKVs recorded by that job. Before reusing a staged file, Splicarr checks its size, tracks, chapters and duration. Untracked files, including leftover `.partial` and `.vob` files, stay in place for inspection. It sends an import again only when the library has no file and the app reports no manual import queued or running. There is no automatic resubmission after an uncertain import and no force-overwrite switch.
 - **Choose** lists every distinct playlist over one minute with its length. Movies show the closest runtime first. Titles left empty are not imported. The chosen files still pass every source, track, library and queue check. A choice replaces automatic matching for that job. During a dry run it waits until dry run is off. Splicarr checks the queue, library target and exact playlist cuts again before importing. **Retry** keeps a valid choice. If the selection has gone stale, **Retry** matches the release again so you can review any new options.
 - Low staging space, a slow import and a release missing from the queue are temporary. The job stays active, shows the reason and tries again at each poll. It goes to review after 24 hours without progress.
 - Warnings from mkvmerge appear in the job details. The file must still pass every check.
@@ -149,7 +150,7 @@ Stop the worker to pause. Keep state and staging together for recovery. Treat re
 
 ## Development
 
-Run `python3 -B -m unittest -v` on Linux or macOS with Python 3.11 or newer. The media integration test skips when tools are missing. Run `sh test-container.sh` to build locally and run the full suite with no external network at test time. Tests generate their own playlists, clips and queue data. The real remux test uses a generated 1080p stream. Import tests simulate the v3 APIs. The GitHub Actions test workflow checks JavaScript syntax and runs the container suite on pull requests and pushes to `main`. It builds the image locally on the runner and does not publish it.
+Run `python3 -B -m unittest -v` on Linux or macOS with Python 3.11 or newer. The media integration test skips when tools are missing. Run `sh test-container.sh` to build locally and run the full suite with no external network at test time. Tests generate their own playlists, clips and queue data. The real remux tests use a generated 1080p stream and a generated DVD. The container script adds `dvdauthor` to a separate test image for this. Import tests simulate the v3 APIs. The GitHub Actions test workflow checks JavaScript syntax and runs the container suite on pull requests and pushes to `main`. It builds the image locally on the runner and does not publish it.
 
 See the [release checklist](RELEASE.md) for integration tests, image distribution and Unraid submission steps. Please [report issues](https://github.com/LuizFmdr/Splicarr/issues) with redacted diagnostics and reproducible steps.
 

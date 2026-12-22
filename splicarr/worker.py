@@ -17,7 +17,9 @@ from .disc import (
     check_source,
     cut_id,
     discover,
+    is_dvd,
     parse,
+    playlists,
     require,
 )
 
@@ -88,13 +90,11 @@ def plan(app, rows, cfg, picks=None):
     if not discs:
         return []
     items = app.plan(rows, discs, root, picks)
-    folders = {disc / "PLAYLIST" for disc in discs}
+    offered = {path for disc in discs for path in playlists(disc)}
     for item in items:
         path = Path(item["playlist"])
-        if path.parent not in folders:
+        if path not in offered:
             raise StaleSelection("playlist left the download")
-        if not path.is_file() or path.suffix != ".mpls":
-            raise StaleSelection("playlist missing")
         cuts = parse(path)
         cut = cut_id(cuts)
         if picks and item.get("cut") != cut:
@@ -159,7 +159,8 @@ def publish(app, job, item, cfg, persist, heartbeat):
         )
         size, info, height = media.inspect(source, heartbeat)
         folder.mkdir(mode=0o750, exist_ok=True)
-        output = folder / (item["name"] + f" - {height}p BluRay REMUX.mkv")
+        kind = "DVD" if is_dvd(source) else "BluRay"
+        output = folder / (item["name"] + f" - {height}p {kind} REMUX.mkv")
         require(output.parent == folder, "unsafe filename")
         require(output.resolve() == output and not output.is_symlink(), "unsafe staging path")
         if item.get("output") == str(output) and output.exists():
