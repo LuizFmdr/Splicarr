@@ -22,6 +22,8 @@ const paths = {
   clock: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2",
   next: "M9 6l6 6-6 6",
   undo: "M8 5 3 10l5 5M3 10h11a5 5 0 0 1 0 10h-3",
+  download: "M12 4v11M7 10l5 5 5-5M4 20h16",
+  pause: "M8 5v14M16 5v14",
   connect: "M7 4v5m10-5v5M4 9h16v2a8 8 0 0 1-16 0ZM12 19v3",
 };
 const icon = (n) =>
@@ -59,7 +61,7 @@ let data,
   dirty = false,
   advanced = false,
   filter = "",
-  order = "updated",
+  order = "",
   reverse = true,
   toastTimer,
   loading = null;
@@ -296,8 +298,10 @@ function detail(j) {
       " · " +
       (j.preview ? "Dry run" : "Live") +
       " · " +
-      cap(j.status) +
+      badges[j.status][2] +
       (j.reason ? '<p class="warn">' + esc(j.reason) + "</p>" : "") +
+      (note(j) ? "<p>" + note(j) + "</p>" : "") +
+      meter(j) +
       "</div>" +
       (j.request ? pending(j) : "") +
       j.items
@@ -333,13 +337,61 @@ function detail(j) {
   );
   modal.querySelectorAll("[data-act]").forEach((el) => (el.onclick = () => act(j, el)));
 }
+// Listed in the order the queue shows them: what the worker handles next comes first.
 const badges = {
-  review: ["review", "warn", "Review"],
-  planned: ["eye", "", "Planned"],
-  active: ["activity", "red", "Active"],
+  importing: ["save", "red", "Importing"],
+  remuxing: ["activity", "red", "Remuxing"],
+  analyzing: ["search", "red", "Analyzing"],
   waiting: ["clock", "", "Waiting"],
-  complete: ["check", "good", "Complete"],
+  downloading: ["download", "", "Downloading"],
+  queued: ["clock", "", "Queued"],
+  stalled: ["clock", "warn", "Stalled"],
+  paused: ["pause", "", "Paused"],
+  warning: ["review", "warn", "Warning"],
+  failed: ["review", "warn", "Failed"],
+  planned: ["eye", "", "Planned"],
+  review: ["review", "warn", "Review"],
+  complete: ["check", "good", "Completed"],
 };
+const rank = (j) => Object.keys(badges).indexOf(j.status);
+const next = (a, b) =>
+  rank(a) - rank(b) || (a.eta || Infinity) - (b.eta || Infinity) || a.updated - b.updated;
+const bytes = (n) =>
+  n < 1e6
+    ? Math.round(n / 1e3) + " kB"
+    : n < 1e9
+      ? Math.round(n / 1e6) + " MB"
+      : (n / 1e9).toFixed(1) + " GB";
+const span = (s) =>
+  s < 3600
+    ? Math.ceil(s / 60) + " min"
+    : s < 86400
+      ? Math.floor(s / 3600) + " h " + Math.floor((s / 60) % 60) + " min"
+      : Math.floor(s / 86400) + " d " + Math.floor((s / 3600) % 24) + " h";
+function note(j) {
+  if (j.status === "waiting" && !j.reason) return "Download complete, not checked for a disc yet";
+  if (!j.disc) return "";
+  return (
+    (j.size ? bytes(j.size) + " · " : "") +
+    (j.disc === "likely" ? "Labelled as a disc" : "Possible disc") +
+    ", checked after the download"
+  );
+}
+function meter(j) {
+  if (j.progress == null || j.status === "waiting") return "";
+  const facts = [Math.floor(j.progress * 100) + "%"];
+  // The apps report no speed. This is the one their time estimate implies.
+  if (j.eta) facts.push(bytes((j.size * (1 - j.progress)) / j.eta) + "/s", span(j.eta) + " left");
+  return (
+    '<div class="meter"><progress max="1" value="' +
+    j.progress +
+    '" aria-label="Progress of ' +
+    esc(j.label) +
+    '"></progress><small>' +
+    facts.join(" · ") +
+    "</small></div>"
+  );
+}
 function rows() {
   let q = search.value.trim().toLowerCase();
   let list = matching(page).filter(
@@ -347,10 +399,15 @@ function rows() {
       (!filter || j.app === filter) &&
       [j.label, j.reason, ...j.items.map((i) => i.name)].join(" ").toLowerCase().includes(q),
   );
+  const sorted = order || (page === "queue" ? "" : "updated");
   list.sort(
-    (a, b) =>
-      (reverse ? -1 : 1) *
-      (order === "updated" ? a.updated - b.updated : String(a[order]).localeCompare(b[order])),
+    sorted
+      ? (a, b) =>
+          (reverse ? -1 : 1) *
+          (sorted === "updated"
+            ? a.updated - b.updated
+            : String(a[sorted]).localeCompare(b[sorted]))
+      : next,
   );
   const heading =
     "<h1>" +
@@ -358,7 +415,17 @@ function rows() {
     " <small>" +
     list.length +
     (list.length === 1 ? " release" : " releases") +
-    "</small></h1>";
+    "</small></h1>" +
+    (page === "queue" ? apps.filter((app) => data.polls[app]?.error) : [])
+      .map(
+        (app) =>
+          '<p class="warn">Could not check ' +
+          cap(app) +
+          " (" +
+          esc(data.polls[app].error) +
+          "). Its downloads may be missing here.</p>",
+      )
+      .join("");
   const setup = !Object.keys(data.polls).length;
   if (!list.length) {
     const text = setup
@@ -369,7 +436,7 @@ function rows() {
           ? "Plans to approve, ambiguous matches and import issues will appear here."
           : page === "history"
             ? "Completed live jobs will appear here."
-            : "Waiting for completed Blu-ray folders in your connected apps.";
+            : "Blu-ray downloads in your connected apps appear here while they download.";
     content.innerHTML =
       heading +
       '<div class="empty">' +
@@ -392,7 +459,7 @@ function rows() {
     field +
     '">' +
     name +
-    (order === field ? (reverse ? " ↓" : " ↑") : "") +
+    (sorted === field ? (reverse ? " ↓" : " ↑") : "") +
     "</button></th>";
   content.innerHTML =
     heading +
@@ -407,8 +474,9 @@ function rows() {
       .map((j, n) => {
         const [ico, color, label] = j.request
           ? ["clock", "", actions[j.request][2]]
-          : badges[j.status] || ["clock", "", j.status];
-        const hint = j.reason || j.items[0]?.name || "";
+          : badges[j.status];
+        const hint =
+          j.reason || note(j) || (j.items.find((i) => !i.done) || j.items[0])?.name || "";
         return (
           '<tr><td class="title"><button data-job="' +
           n +
@@ -435,6 +503,7 @@ function rows() {
             : j.preview && j.status !== "planned"
               ? "<small>Preview</small>"
               : "") +
+          meter(j) +
           '</td><td class="time muted">' +
           when(j.updated) +
           '</td><td class="' +
@@ -463,7 +532,7 @@ function rows() {
   content.querySelectorAll("[data-order]").forEach(
     (el) =>
       (el.onclick = () => {
-        reverse = order === el.dataset.order ? !reverse : false;
+        reverse = sorted === el.dataset.order ? !reverse : false;
         order = el.dataset.order;
         rows();
       }),
@@ -772,6 +841,8 @@ window.addEventListener("hashchange", () => {
   dirty = false;
   modal.close();
   search.value = "";
+  order = "";
+  reverse = true;
   toggleNav(false);
   if (data) render();
   load();

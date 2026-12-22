@@ -300,7 +300,8 @@ tbody tr:hover td {
 }
 .title {
   width: 100%;
-  max-width: 440px;
+  /* Take the space the other columns leave, and cut long names to fit. */
+  max-width: 0;
 }
 .title button {
   text-align: left;
@@ -321,6 +322,33 @@ td.actions {
 .actions .btn {
   padding: 5px 10px;
   margin-right: 8px;
+}
+.meter {
+  width: 190px;
+}
+.meter small {
+  display: block;
+  margin-top: 4px;
+}
+progress {
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 4px;
+  margin-top: 8px;
+  border: 0;
+  border-radius: 2px;
+  background: var(--line);
+  overflow: hidden;
+}
+progress::-webkit-progress-bar {
+  background: var(--line);
+}
+progress::-webkit-progress-value {
+  background: var(--red);
+}
+progress::-moz-progress-bar {
+  background: var(--red);
 }
 .badge svg {
   width: 16px;
@@ -627,6 +655,12 @@ dd {
   }
   .title {
     max-width: 135px;
+  }
+  .meter {
+    width: 120px;
+  }
+  .meter small {
+    white-space: normal;
   }
   .actions .btn {
     margin-right: 0;

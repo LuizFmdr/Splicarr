@@ -173,6 +173,43 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(self.pl.is_file())
         self.assertFalse(list(self.cfg.stage.iterdir()))
 
+    def test_web_names_each_step_of_a_running_job(self):
+        seen = []
+
+        def look():
+            (job,) = web.jobs(self.cfg)
+            seen.append((job["status"], job["progress"]))
+
+        def api(endpoint, *args, **kwargs):
+            if endpoint == "command/3":
+                look()
+            return self.api(endpoint, *args, **kwargs)
+
+        def convert(source, output, *args):
+            partial = output.with_suffix(".partial")
+            partial.write_bytes(b"x" * 48)
+            look()
+            partial.unlink()
+            return self.write_video(source, output)
+
+        def inspect(*args):
+            look()
+            return 192, self.info, 1080
+
+        self.app.api.side_effect = api
+        self.convert.side_effect = convert
+        with patch.object(worker.media, "inspect", side_effect=inspect):
+            self.start()
+        look()
+        steps = [("analyzing", None), ("remuxing", 0.25), ("importing", None), ("complete", None)]
+        self.assertEqual(seen, steps)
+
+    def test_web_shows_a_delayed_job_as_waiting(self):
+        self.cfg = replace(self.cfg, reserve=10**20)
+        self.start()
+        (job,) = web.jobs(self.cfg)
+        self.assertEqual((job["status"], job["reason"]), ("waiting", "low staging space"))
+
     def test_ambiguous_and_existing(self):
         make_pl(self.bd, 2, (2, 5999))
         self.start()

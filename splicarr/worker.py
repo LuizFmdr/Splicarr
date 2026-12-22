@@ -173,8 +173,9 @@ def publish(app, job, item, cfg, persist, heartbeat):
         else:
             if shutil.disk_usage(cfg.stage).free <= size * 1.15 + cfg.reserve:
                 raise Later("low staging space")
-            if job.pop("reason", None):
-                persist()
+            job.pop("reason", None)
+            item["sourceSize"] = size
+            persist()
             warnings = media.convert(source, output, info, heartbeat)
             staged = output.stat()
             item.update(output=str(output), warnings=warnings, size=staged.st_size)
