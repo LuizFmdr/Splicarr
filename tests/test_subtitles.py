@@ -36,6 +36,10 @@ def answer(*offsets, verdict="solid", sigma=12, ratio=1):
 WRONG = answer(400000, verdict="nothing", sigma=3)
 
 
+def kept_copy(state, sub):
+    return (state / "replaced" / sub.relative_to(sub.anchor)).read_text()
+
+
 class CutTests(unittest.TestCase):
     def test_retime_keeps_text_encoding_and_order(self):
         data = srt([(1000, 2000), (5000, 6000), (7000, 8000)], "Olé --> caf\xe9")
@@ -171,6 +175,36 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual((self.season / "E2.en.srt").read_text(), "moved")
         self.assertEqual(work.backup(self.season / "E2.en.srt").read_text(), "late")
 
+    def test_lines_are_found_in_files_that_were_already_repaired(self):
+        subs = [self.add("E1", "one two"), self.add("E2", "none"), self.add("E3", "x", "pt")]
+        offered = []
+
+        def by_words(video, sub, data, state, server, others):
+            offered.append((video.stem, sorted(others)))
+            text = next((t for _, t in others if b" " in t), data)
+            part = text.split()[int(video.stem[1]) - 1]
+            return "wrong", part, "right lines were elsewhere"
+
+        def run(fix, *only):
+            work = Checker(self.state, fix=fix, whisper="tcp://x:1")
+            pending = work.pending
+            with (
+                patch.object(subtitles, "by_words", by_words),
+                patch.object(work, "pending", lambda v, s: v.stem in only and pending(v, s)),
+            ):
+                work.folder(self.season)
+            return self.rows(work)
+
+        self.assertEqual(run(False, "E1", "E2"), {"E1": "wrong", "E2": "wrong"})
+        self.assertEqual([s.read_text() for s in subs], ["one two", "none", "x"])
+        # E1 loses the lines of E2 when it is repaired. A later run still finds them.
+        self.assertEqual(run(True, "E1"), {"E1": "fixed", "E2": "wrong"})
+        self.assertEqual(run(True, "E1", "E2"), {"E1": "fixed", "E2": "fixed"})
+        self.assertEqual([s.read_text() for s in subs], ["one", "two", "x"])
+        self.assertIn(("E1.en.srt", b"one two"), offered[-1][1])
+        self.assertNotIn("E3.pt.srt", [name for _, others in offered for name, _ in others])
+        self.assertEqual(kept_copy(self.state, subs[0]), "one two")
+
     def test_other_languages_never_donate(self):
         self.add("E1", "b")
         self.add("E2", "a", "pt")
@@ -238,6 +272,7 @@ class TranscriptTests(unittest.TestCase):
         self.lines = [" ".join(rng.sample(words, 5)) for _ in range(120)]
         self.starts = [4000 * n + rng.randint(0, 900) for n in range(120)]
         self.heard = [(s, text.split()) for s, text in zip(self.starts, self.lines, strict=True)]
+        self.length = 480
 
     def subtitle(self, starts, lines=None):
         data = srt([(s, s + 1500) for s in starts])
@@ -245,21 +280,23 @@ class TranscriptTests(unittest.TestCase):
             data = data.replace(b"\nLine %d\r" % n, b"\n" + text.encode() + b"\r")
         return data
 
-    def ask(self, data, spoken="eng", tag="en"):
-        spans = [(s, s + 1500) for s in self.starts]
-        words = dict(self.heard)
+    def hear(self, server, sound, spans, tag):
+        """What is said between two times, forgiving 0.4 seconds at each end."""
+        return [
+            (a, [w for s, text in self.heard if a - 400 <= s and s + 1500 <= b + 400 for w in text])
+            for a, b in spans
+        ]
+
+    def ask(self, data, spoken="eng", tag="en", others=()):
+        spans = [(s, s + 1500) for s, _ in self.heard]
         with (
             patch.object(subtitles, "speech_in", return_value=spans),
             patch.object(transcript, "track", return_value=(1, spoken)),
-            patch.object(transcript, "listen", return_value=b""),
-            patch.object(
-                transcript,
-                "hear",
-                lambda server, sound, spans, tag: [(s, words[s]) for s, _ in spans],
-            ),
+            patch.object(transcript, "listen", return_value=bytes(self.length * transcript.RATE)),
+            patch.object(transcript, "hear", self.hear),
         ):
             return subtitles.by_words(
-                Path("E1.mkv"), Path(f"E1.{tag}.srt"), data, None, "tcp://x:1"
+                Path("E1.mkv"), Path(f"E1.{tag}.srt"), data, None, "tcp://x:1", others
             )
 
     def error(self, data):
@@ -279,11 +316,82 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(status, "off")
         self.assertLessEqual(self.error(moved), 100)
 
+    def test_a_move_that_is_not_heard_better_is_dropped(self):
+        late = self.subtitle([s + 1500 for s in self.starts])
+        self.assertEqual(self.ask(late)[0], "off")
+        with patch.object(transcript, "said_when_shown", side_effect=[0.68, 0.60]):
+            self.assertEqual(self.ask(late), ("unsure", None, ""))
+
     def test_other_frame_rate_with_a_jump(self):
         fast = [round(s * 25 / 24) + 7000 * (n > 60) for n, s in enumerate(self.starts)]
         status, moved, _ = self.ask(self.subtitle(fast))
         self.assertEqual(status, "off")
         self.assertLessEqual(self.error(moved), 100)
+
+    def shown(self, data):
+        return dict(zip(texts(data), (start for start, _ in cues(data)), strict=True))
+
+    def check_places(self, data, numbers):
+        """These lines and no others are shown, each when it is said."""
+        shown = self.shown(data)
+        self.assertEqual(set(shown), {self.lines[n] for n in numbers})
+        self.assertLessEqual(
+            max(abs(shown[self.lines[n]] - self.starts[n]) for n in numbers), 100
+        )
+        self.assertEqual(cues(data), sorted(cues(data)))
+
+    def test_segments_in_another_order(self):
+        # The subtitle has the third part first. The video never shows the fourth.
+        order = [*range(80, 110), *range(40), *range(40, 80)]
+        extra = [f"zz{n} yy{n} xx{n} ww{n}" for n in range(20)]
+        starts = [4000 * n for n in range(140)]
+        places = [starts[n] + self.starts[cue] % 4000 for n, cue in enumerate(order)]
+        data = self.subtitle(places + starts[110:130], [self.lines[n] for n in order] + extra)
+        status, moved, detail = self.ask(data)
+        self.assertEqual(status, "off")
+        self.check_places(moved, range(110))
+        self.assertIn("110 of 130 lines fit", detail)
+        self.assertIn("15 s of speech without a line", detail)
+
+    def test_a_segment_missing_in_the_middle_is_not_squeezed_in(self):
+        extra = [f"zz{n} yy{n} xx{n} ww{n}" for n in range(12)]
+        late = [s + 48000 for s in self.starts[60:]]
+        between = [240000 + 4000 * n for n in range(12)]
+        data = self.subtitle(
+            self.starts[:60] + between + late, self.lines[:60] + extra + self.lines[60:]
+        )
+        status, moved, _ = self.ask(data)
+        self.assertEqual(status, "off")
+        self.check_places(moved, range(120))
+
+    def test_right_lines_are_cut_out_of_another_subtitle(self):
+        # Each subtitle covers three cartoons, and this video is the second one of the other.
+        wrong = self.subtitle(self.starts, [f"zz{n} yy{n} xx{n} ww{n}" for n in range(120)])
+        whole = self.subtitle(self.starts)
+        self.heard = [(s - 160000, text) for s, text in self.heard[40:80]]
+        self.starts = [s - 160000 for s in self.starts]
+        self.length = 160
+        status, moved, detail = self.ask(wrong, others=[("E2.en.srt", whole)])
+        self.assertEqual(status, "wrong")
+        self.check_places(moved, range(40, 80))
+        self.assertTrue(detail.startswith("right lines were in E2.en.srt, 40 of 120 lines fit"))
+        # The proof is a second listen while the lines are shown. Without it nothing moves.
+        with patch.object(transcript, "on_time", return_value=(0.3, 0)):
+            self.assertEqual(self.ask(wrong, others=[("E2.en.srt", whole)])[1], None)
+
+    def test_a_repeated_verse_stays_in_its_place(self):
+        # The first time it is said, the subtitle words it differently.
+        for n in range(8):
+            self.heard[30 + n] = (self.starts[30 + n], self.lines[60 + n].split())
+            self.heard[60 + n] = (self.starts[60 + n], [])
+        times = [(s, s + 1500) for s in self.starts]
+        lines = [(s, text.split()) for s, text in zip(self.starts, self.lines, strict=True)]
+        lines[30:38] = [(s, text[:2]) for s, text in lines[30:38]]
+        for n in range(8):
+            lines[30 + n] = (lines[30 + n][0], self.lines[60 + n].split()[::2])
+        heard = [(s, s + 1500, text) for s, text in self.heard]
+        placed = transcript.arrange(times, lines, heard)
+        self.assertEqual(placed, dict(enumerate(times)))
 
     def test_markup_and_sound_descriptions_are_not_speech(self):
         text = "<i>JOHN: Don't go.</i>\n[door slams] (sighs) ♪"

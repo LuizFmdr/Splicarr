@@ -24,6 +24,8 @@ LANGUAGES = {
 # Subtitles timed for one frame rate and played at another.
 RATIOS = (1, 24 / 25, 25 / 24, 23.976 / 25, 25 / 23.976, 23.976 / 24, 24 / 23.976)
 NEAR = 500  # ms. A line that starts this close to its speech reads as in sync.
+PIECE = 2000  # ms. Lines whose shift differs less than this belong to the same segment.
+REACH = 8000  # ms. How far a segment may go on past the last line that was recognized.
 
 
 def words(text):
@@ -90,6 +92,22 @@ def transcribe(server, sound, language):
     raise ConnectionError("Whisper closed the connection without an answer")
 
 
+def overlap(cues, heard):
+    """The share of heard three-word phrases found in the subtitle, wherever they are."""
+
+    def triples(words):
+        return list(zip(words, words[1:], words[2:], strict=False))
+
+    known = set(triples([word for _, line in cues for word in line]))
+    said = [phrase for _, text in heard for phrase in triples(text)]
+    return sum(phrase in known for phrase in said) / max(1, len(said))
+
+
+def phrases(text, sound):
+    matcher = difflib.SequenceMatcher(None, text, sound, autojunk=False)
+    return [block for block in matcher.get_matching_blocks() if block.size >= 3]
+
+
 def compare(cues, heard):
     """Line up the words of the cues with the words heard.
 
@@ -104,13 +122,8 @@ def compare(cues, heard):
     sound = [
         (word, start if not i else None) for start, text in heard for i, word in enumerate(text)
     ]
-    matcher = difflib.SequenceMatcher(
-        None, [w for w, _ in text_words], [w for w, _ in sound], autojunk=False
-    )
     found, anchors = 0, []
-    for a, b, size in matcher.get_matching_blocks():
-        if size < 3:
-            continue
+    for a, b, size in phrases([w for w, _ in text_words], [w for w, _ in sound]):
         found += size
         for i in range(size - 1):
             cue, start = text_words[a + i][1], sound[b + i][1]
@@ -153,3 +166,115 @@ def follow(times, anchors):
             placed = [(round(a * ratio) + by, round(b * ratio) + by) for (a, b), by in joined]
             best = (score, placed)
     return best
+
+
+def spoken(line, start, end, heard):
+    """The share of a line's words that are heard around the time it is shown."""
+    near = {w for a, b, said in heard if a < end + 1000 and b > start - 1000 for w in said}
+    return sum(word in near for word in line) / max(1, len(line))
+
+
+def pieces(cues, heard):
+    """Groups of lines that are shifted alike, as (cue, shift, whether the shift is exact).
+
+    A line inside a longer stretch of speech gets its time from its place among the words.
+    """
+    text = [(word, n, not i) for n, (_, line) in enumerate(cues) for i, word in enumerate(line)]
+    sound = [
+        (word, start + (end - start) * i // len(line), not i)
+        for start, end, line in heard
+        for i, word in enumerate(line)
+    ]
+    found = []
+    for a, b, size in phrases([w for w, *_ in text], [w for w, *_ in sound]):
+        matched = zip(text[a : a + size], sound[b : b + size], strict=True)
+        for (_, cue, opens), (_, time, exact) in matched:
+            if not opens:
+                continue
+            shift = time - cues[cue][0]
+            gaps = [abs(statistics.median(s for _, s, _ in p[-5:]) - shift) for p in found]
+            if gaps and min(gaps) <= PIECE:
+                found[gaps.index(min(gaps))].append((cue, shift, exact))
+            else:
+                found.append([(cue, shift, exact)])
+    return sorted((piece for piece in found if len(piece) >= 4), key=len, reverse=True)
+
+
+def arrange(times, cues, heard):
+    """Find where each cue is said when segments are missing or in another order.
+
+    Takes the speech as (start, end, words). Returns the new time of every cue that belongs
+    in the video. The others are left out: shown anywhere, they would be wrong.
+    """
+    placed, shifts = {}, {}
+
+    def place(cue, shift):
+        placed[cue] = tuple(time + shift[cue] for time in times[cue])
+        shifts[cue] = shift
+
+    while True:
+        # A repeated phrase can match in the wrong place. The largest piece goes first and also
+        # claims the lines heard at its shift, so a repeat finds nothing left to match.
+        busy = placed.values()
+        found = pieces(
+            [(start, [] if n in placed else line) for n, (start, line) in enumerate(cues)],
+            [(a, b, [] if any(s < b and e > a for s, e in busy) else w) for a, b, w in heard],
+        )
+        if not found:
+            break
+        piece, *others = found
+        others = {cue for other in others for cue, *_ in other}
+        exact = [(cue, shift) for cue, shift, sharp in piece if sharp]
+        middle = round(statistics.median(shift for _, shift, _ in piece))
+        shift = moves(exact, len(cues)) if exact else [middle] * len(cues)
+        for cue, *_ in piece:
+            place(cue, shift)
+        for cue in range(piece[0][0], piece[-1][0]):
+            start, end = (time + shift[cue] for time in times[cue])
+            if cue not in placed and cue not in others and len(cues[cue][1]) > 2:
+                if spoken(cues[cue][1], start, end, heard) >= 0.6:
+                    place(cue, shift)
+
+    # Lines nobody recognized, such as songs and noises, follow the piece around them.
+    known = sorted(placed)
+    for cue in sorted(set(range(len(times))) - set(known)) if known else ():
+        i = bisect.bisect(known, cue)
+        before, after = known[max(0, i - 1) : i], known[i : i + 1]
+        inside = before and after and shifts[before[0]] is shifts[after[0]]
+        for near in before + after:
+            start, end = (time + shifts[near][cue] for time in times[cue])
+            gap = max(start - placed[near][1], placed[near][0] - end)
+            if (inside or gap <= REACH) and not any(
+                s < end - 200 and e > start + 200 for s, e in placed.values()
+            ):
+                placed[cue] = start, end
+                break
+    return placed
+
+
+def said_when_shown(server, sound, lines, language, shift=0):
+    """Listen only while a sample of lines is shown, and count their words that are said then.
+
+    Of five episodes, right times gave 0.72 to 0.82 and times two seconds off at most 0.34.
+    """
+    lines = [line for line in lines if len(line[2]) >= 4]
+    lines = lines[:: len(lines) // 20 + 1]
+    if len(lines) < 5:
+        return 0
+    spans = [(max(0, start + shift), end + shift) for start, end, _ in lines]
+    said = [set(text) for _, text in hear(server, sound, spans, language)]
+    return statistics.mean(
+        sum(word in near for word in text) / len(text)
+        for (*_, text), near in zip(lines, said, strict=True)
+    )
+
+
+def on_time(server, sound, lines, language):
+    """The best share of words said when shown, and how far all lines should move for it."""
+    shares = {
+        shift: said_when_shown(server, sound, lines, language, shift)
+        for shift in (0, -NEAR, NEAR)
+    }
+    # Captions often run slightly late, so only a clear gain is a reason to move them.
+    best = max(shares, key=lambda shift: shares[shift] - 0.1 * (shift != 0))
+    return shares[best], best
