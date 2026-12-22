@@ -7,6 +7,20 @@ import urllib.request
 
 from .disc import Review, StaleSelection, choices, movie, require, season_map
 
+NOT_DISC = re.compile(
+    r"(?i)\b(remux|x26[45]|xvid|divx|(bd|br|dvd)-?rip)\b|\.(mkv|mp4|m4v|avi|ts|m2ts|wmv)$"
+)
+
+
+def disc_guess(row):
+    """Judge a queue entry by its labels. The files of an unfinished download prove nothing."""
+    quality = (row.get("quality") or {}).get("quality") or {}
+    if quality.get("name") == "BR-DISK":
+        return "likely"
+    # Sonarr has no quality for discs. It files them with ordinary Blu-ray encodes.
+    source = quality.get("source", "unknown") in ("bluray", "unknown")
+    return "possible" if source and not NOT_DISC.search(row.get("title", "")) else None
+
 
 def safe(text):
     clean = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", text).strip(". ")
@@ -19,6 +33,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Arr:
+    timeout = 90
+
     def __init__(self, endpoint):
         self.endpoint = endpoint
         self.app = endpoint.name
@@ -37,7 +53,7 @@ class Arr:
             headers={"X-Api-Key": self.key, "Content-Type": "application/json"},
             data=None if body is None else json.dumps(body).encode(),
         )
-        with self.http.open(req, timeout=90) as response:
+        with self.http.open(req, timeout=self.timeout) as response:
             return json.load(response)
 
     def queue(self):
