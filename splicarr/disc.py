@@ -1,5 +1,7 @@
 """Conservative, read-only BDMV inspection and playlist matching."""
 
+import hashlib
+import json
 import os
 import re
 from collections import defaultdict
@@ -8,6 +10,16 @@ from pathlib import Path
 
 class Review(Exception):
     """Do not attempt automatic import."""
+
+    choices = None  # What the user can pick from when only the match is unclear.
+
+
+class StaleSelection(Review):
+    """The user must see current options before choosing again."""
+
+
+class Later(Exception):
+    """Nothing is wrong with the release. Try again at the next poll."""
 
 
 def require(ok, reason):
@@ -18,6 +30,7 @@ def require(ok, reason):
 def discover(root):
     """Bound traversal and never follow links supplied by a download."""
     result = []
+    problem = ""
 
     def unreadable(error):
         raise Review("unreadable download directory") from error
@@ -30,11 +43,16 @@ def discover(root):
             require((d / "index.bdmv").is_file(), "missing disc index")
             result.append(d)
         for name in dirs + files:
-            require(not (d / name).is_symlink(), "symlink inside download")
+            if (d / name).is_symlink():
+                require(name.upper() != "BDMV", "symlink inside download")
+                problem = "symlink inside download"
             require(name.upper() not in ("AACS", "BDSVM"), "protected disc layout")
             require(not name.lower().endswith(".iso"), "ISO requires review")
         for name in files:
-            require((d / name).is_file(), "special file inside download")
+            if not (d / name).is_file():
+                problem = problem or "special file inside download"
+    # Ordinary downloads may hold links. Only a disc has to be free of them.
+    require(not (result and problem), problem)
     return sorted(result)
 
 
@@ -66,6 +84,11 @@ def parse(path):
     return tuple(items)
 
 
+def cut_id(items):
+    """Identify a cut by its ordered clips and exact in/out points."""
+    return hashlib.sha256(json.dumps(items).encode()).hexdigest()
+
+
 def length(items):
     return sum(end - start for _, start, end in items) / 45000
 
@@ -78,6 +101,31 @@ def titles(disc):
             result.setdefault(items, path)
     require(result, "no readable playlists")
     return result
+
+
+def choices(targets, discs, runtime=None):
+    """List every distinct cut. Skip playlists that automatic matching cannot read."""
+    found = []
+    for disc in discs:
+        seen = set()
+        for path in sorted((disc / "PLAYLIST").glob("*.mpls")):
+            try:
+                items = parse(path)
+            except Review:
+                continue
+            if length(items) > 60 and items not in seen:
+                seen.add(items)
+                found.append(
+                    {
+                        "playlist": str(path),
+                        "seconds": round(length(items)),
+                        "clips": len(items),
+                        "cut": cut_id(items),
+                    }
+                )
+    if runtime:
+        found.sort(key=lambda cut: abs(cut["seconds"] - runtime * 60))
+    return {"targets": targets, "playlists": found} if targets and found else None
 
 
 def movie(disc, runtime):
@@ -157,9 +205,10 @@ def season_map(discs, catalog, hint, runtime, root):
     return mapping
 
 
-def check_source(playlist):
+def check_source(playlist, cuts=None):
     """Verify all referenced clips, including multi-clip movie playlists."""
-    cuts = parse(playlist)
+    if cuts is None:
+        cuts = parse(playlist)
     require(cuts and length(cuts) > 60, "empty or short playlist")
     size = 0
     for clip, _, _ in cuts:
