@@ -315,6 +315,13 @@ td small {
   text-overflow: ellipsis;
   overflow: hidden;
 }
+td.actions {
+  text-align: right;
+}
+.actions .btn {
+  padding: 5px 10px;
+  margin-right: 8px;
+}
 .badge svg {
   width: 16px;
   height: 16px;
@@ -425,6 +432,7 @@ legend {
 .field small {
   grid-column: 2;
 }
+.field select,
 .field input:not([type="checkbox"]) {
   padding: 8px 10px;
   width: 100%;
@@ -460,6 +468,7 @@ dialog::backdrop {
   overflow-wrap: anywhere;
 }
 dialog h2 {
+  overflow-wrap: anywhere;
   background: var(--bar);
   padding: 16px 22px;
   display: flex;
@@ -601,9 +610,14 @@ dd {
     padding: 11px 5px;
   }
   .title {
-    max-width: 145px;
+    max-width: 135px;
+  }
+  .actions .btn {
+    margin-right: 0;
+    padding: 5px 8px;
   }
   .optional,
+  .actions [data-job]:not(.btn),
   td .app span {
     display: none;
   }
