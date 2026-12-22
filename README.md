@@ -168,7 +168,7 @@ Stop the worker to pause. Keep state and staging together for recovery. Treat re
 
 Run `python3 -B -m unittest -v` on Linux or macOS with Python 3.11 or newer. The media integration test skips when tools are missing. Run `sh test-container.sh` to build locally and run the full suite with no external network at test time. Tests generate their own playlists, clips and queue data. The real remux tests use a generated 1080p stream and a generated DVD. The container script adds `dvdauthor` to a separate test image for this. Import tests simulate the v3 APIs. The GitHub Actions test workflow checks JavaScript syntax and runs the container suite on pull requests and pushes to `main`. It builds the image locally on the runner and does not publish it. Pushing a `v*` tag runs the publish workflow, which builds and tests the image, pushes it to `ghcr.io/luizfmdr/splicarr` and creates a prerelease.
 
-See the [release checklist](RELEASE.md) for integration tests, image distribution and Unraid submission steps. Please [report issues](https://github.com/LuizFmdr/Splicarr/issues) with redacted diagnostics and reproducible steps.
+See the [release checklist](RELEASE.md) for integration tests, image distribution and Unraid submission steps. To report a bug, suggest a feature or send a change, read the [contributing guide](CONTRIBUTING.md). Report vulnerabilities through the [security policy](SECURITY.md).
 
 ## License
 

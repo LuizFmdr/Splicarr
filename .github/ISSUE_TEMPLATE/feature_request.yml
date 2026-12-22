@@ -1,0 +1,25 @@
+name: Feature request
+description: Suggest something Splicarr should do.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Splicarr does not decrypt discs, bypass copy protection or re-encode video. Requests for these will be closed.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem do you want to solve?
+      description: Describe the situation, not only the solution. This issue will be public, so leave out private paths and addresses.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What should Splicarr do?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What do you do today instead?
