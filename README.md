@@ -54,10 +54,11 @@ Splicarr can also check the external subtitles in your library against the sound
 | --- | --- |
 | Shifted, drifting, or off from some point onward | Moves the lines with [LAPSE](https://github.com/Schwponaco-org/lapse). When the subtitle has to jump back, Splicarr picks the pause where the jump fits, because LAPSE can cut a few lines early. |
 | Belongs to another episode | Looks for the right subtitle among the other episodes in the folder and puts it in place. If none fits, it asks Bazarr to blacklist the download and get another one, up to three times. |
+| Segments missing or in another order, for example a file for a whole broadcast next to videos of single cartoons | With `WHISPER_URL` set, finds the subtitle in the folder that has the words, cuts out the lines this video needs and moves each segment to where it is said. Lines that are not said in the video are left out. |
 | Unclear from the sound alone | With `WHISPER_URL` set, compares the words with a transcript. That settles most of these files, including subtitles with several jumps or the wrong speed. |
 | Still unclear | Nothing. The file is listed for you to look at. |
 
-A subtitle counts as wrong only when it clearly matches a different video in the same folder, or when the transcript is in its language and hardly any words match. A repair made from the sound is measured again and dropped unless it lands within 0.3 seconds. A repair made from a transcript has to place at least 80% of the lines it was not based on within half a second. The first original of each file is kept under `/state/replaced`. Put it back by hand and Splicarr leaves that file alone.
+A subtitle counts as wrong only when it clearly matches a different video in the same folder, or when the transcript is in its language and hardly any words match. A repair made from the sound is measured again and dropped unless it lands within 0.3 seconds. A repair made from a transcript has to place at least 80% of the lines it was not based on within half a second. When segments are moved or cut out, Splicarr listens again while a sample of the lines is shown, and at least half of their words must be said right then. The report names the file the lines came from, how many fit and how much speech has no line. The first original of each file is kept under `/state/replaced`. Put it back by hand and Splicarr leaves that file alone.
 
 Subtitle tracks inside the video are ignored on purpose. Many external files are extracted from them and share their mistakes.
 
@@ -70,7 +71,7 @@ docker exec splicarr python3 -m splicarr subtitles
 docker exec splicarr python3 -m splicarr subtitles "/tv/Example Show/Season 01"
 ```
 
-The first command prints the findings. The second checks one folder now. Splicarr looks for new files about every 10 minutes and starts with the newest. The first pass reads the audio of every video that has an external subtitle, so a large library can take days. Results show on the command line only.
+The first command prints the findings. The second checks one folder now. Splicarr looks for new files about every 10 minutes and starts with the newest. The first pass reads the audio of every video that has an external subtitle, so a large library can take days. Videos without any external subtitle are not touched, even when another file has their lines. Results show on the command line only.
 
 Statuses are `ok`, `off` (would be moved), `wrong` (another episode), `unmatched` (another episode, no replacement here and no Bazarr set), `fixed`, `requested` (asked Bazarr for another one), `waiting` (the provider is paused, asked again later), `unsure` (seems right, speech too unclear to move it), `suspect` (no clear match with any video in the folder), `held` (a repair did not check out or Bazarr could not help), `restored` and `failed`. Shows with constant music, laughter or little dialogue often end up `unsure`. Forced subtitles are skipped. Two languages are never mixed.
 
