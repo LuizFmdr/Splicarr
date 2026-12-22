@@ -14,6 +14,7 @@ import time
 import urllib.parse
 import urllib.request
 from contextlib import closing
+from itertools import pairwise
 from pathlib import Path
 
 from . import transcript
@@ -29,6 +30,9 @@ PLAUSIBLE_MS, PLAUSIBLE_SIGMA = 3000, 4.5
 DOWNLOADS = 3  # replacements requested from Bazarr per subtitle
 RETRY = 3600  # seconds before asking again when a provider is paused
 SURE = 0.8  # share of lines that must land within half a second to trust a transcript
+# Share of heard phrases that a subtitle holds, in any order, to be the text of a video. In a
+# show of short cartoons the right file had 0.5 to 0.9 and every other one less than 0.2.
+KNOWN = 0.35
 RESCAN = 600  # seconds between looks for new files
 STAMP = re.compile(rb"(\d{1,3}):(\d\d):(\d\d)[,.](\d{3})")
 
@@ -100,6 +104,21 @@ def retime(data, times):
             line = STAMP.sub(lambda _, pair=pair: stamp(next(pair)), line, count=2)
         lines.append(line)
     return b"".join(lines)
+
+
+def pick(data, order):
+    """An SRT file with only these cues, in this order. Their times stay as they were."""
+    lines = data.splitlines(keepends=True)
+    marks = [n for n, line in enumerate(lines) if timing(line)]
+    blocks = []
+    for number, cue in enumerate(order, 1):
+        first = marks[cue]
+        # The line before the next time is the number of that cue.
+        last = marks[cue + 1] - 1 if cue + 1 < len(marks) else len(lines)
+        end = b"\r\n" if lines[first].endswith(b"\r\n") else b"\n"
+        text = b"".join(lines[first:last]).rstrip(b"\r\n")
+        blocks.append(b"%d" % number + end + text + end)
+    return end.join(blocks) if blocks else b""
 
 
 def distance(points, value):
@@ -196,9 +215,17 @@ def measure(video, name, data, state, quick=False):
     return report, moved
 
 
-def by_words(video, sub, data, state, server):
+def said_lines(data):
+    return [
+        (start, transcript.said(text))
+        for (start, _), text in zip(cues(data), texts(data), strict=True)
+    ]
+
+
+def by_words(video, sub, data, state, server, others=()):
     """Compare a subtitle with a transcript when the speech alone settles nothing.
 
+    Others are names and texts of subtitles that may hold the lines this video needs.
     Returns a status, the moved subtitle if there is one, and a description.
     """
     times = cues(data)
@@ -209,28 +236,102 @@ def by_words(video, sub, data, state, server):
     stream, spoken = transcript.track(video)
     if spoken != "und" and spoken not in transcript.LANGUAGES.get(tag, (tag,)):
         return "unsure", None, ""
-    lines = [
-        (start, transcript.said(text)) for (start, _), text in zip(times, texts(data), strict=True)
-    ]
+    lines = said_lines(data)
     sound = transcript.listen(video, stream)
     # Every fourth stretch is enough to recognize the episode and a subtitle that is fine.
     heard = transcript.hear(server, sound, spans[::4], tag)
+    if (count := sum(len(text) for _, text in heard)) < 150:
+        heard = transcript.hear(server, sound, spans, tag)
+        count = sum(len(text) for _, text in heard)
     share, anchors = transcript.compare(lines, heard)
-    if share < 0.15 and spoken != "und" and sum(len(text) for _, text in heard) >= 150:
-        return "wrong", None, ""
-    if share < 0.5 or len(anchors) < 10:
-        return "unsure", None, ""
-    if transcript.near_share([move for _, move in anchors]) >= SURE:
+    status = "wrong" if share < 0.15 and spoken != "und" and count >= 150 else "unsure"
+    if transcript.overlap(lines, heard) < KNOWN:
+        ranked = [(transcript.overlap(said_lines(t), heard), name, t) for name, t in others]
+        known, source, data = max(ranked, default=(0, "", b""))
+        if known < KNOWN:
+            return status, None, ""
+        if len(heard) < len(spans):
+            heard = transcript.hear(server, sound, spans, tag)
+        moved, _, detail = by_segments(server, sound, tag, spans, heard, data)
+        if moved is None:
+            return status, None, ""
+        return "wrong", moved, f"right lines were in {source}, {detail}"
+
+    enough = share >= 0.5 and len(anchors) >= 10
+    if enough and transcript.near_share([move for _, move in anchors]) >= SURE:
         return "ok", None, ""
-    heard = transcript.hear(server, sound, spans, tag)
-    _, anchors = transcript.compare(lines, heard)
-    before = transcript.near_share([move for _, move in anchors])
-    if before >= SURE:
+    if len(heard) < len(spans):
+        heard = transcript.hear(server, sound, spans, tag)
+        _, anchors = transcript.compare(lines, heard)
+    if enough:
+        before = transcript.near_share([move for _, move in anchors])
+        if before >= SURE:
+            return "ok", None, ""
+        after, moved = transcript.follow(times, anchors)
+        # A long jump back means that the lines before it belong to a segment that is missing.
+        whole = all(
+            later[0] > start - transcript.REACH for (start, _), later in pairwise(moved)
+        )
+        if whole and after >= SURE and after >= before + 0.1:
+            moved = retime(data, moved)
+            if not better(server, sound, tag, data, moved):
+                return "unsure", None, ""
+            detail = f"by transcript, lines in sync {before:.0%} to {after:.0%}"
+            return "off", moved, detail
+    moved, still, detail = by_segments(server, sound, tag, spans, heard, data)
+    if still:
         return "ok", None, ""
-    after, moved = transcript.follow(times, anchors)
-    if after < SURE or after < before + 0.1:
+    if moved is None or not better(server, sound, tag, data, moved):
         return "unsure", None, ""
-    return "off", retime(data, moved), f"by transcript, lines in sync {before:.0%} to {after:.0%}"
+    return "off", moved, detail
+
+
+def better(server, sound, tag, old, new):
+    """Whether clearly more words are said while they are shown than before the move.
+
+    Loose captions can look off by their anchors although every line is shown in time.
+    """
+    was, now = (
+        transcript.said_when_shown(
+            server, sound, [(*t, text) for t, (_, text) in zip(cues(d), said_lines(d))], tag
+        )
+        for d in (old, new)
+    )
+    return now >= was + 0.05
+
+
+def by_segments(server, sound, tag, spans, heard, data):
+    """Move the segments of a subtitle to where they are said, and leave the others out.
+
+    Returns the new subtitle, whether its lines were in place already, and a description.
+    There is no new subtitle unless the words are heard while they are shown.
+    """
+    times, lines = cues(data), said_lines(data)
+    stretches = [(*span, text) for span, (_, text) in zip(spans, heard, strict=True)]
+    placed = transcript.arrange(times, lines, stretches)
+    shown = [(*placed[cue], lines[cue][1]) for cue in sorted(placed)]
+    share, shift = transcript.on_time(server, sound, shown, tag)
+    if share < 0.5:
+        return None, False, ""
+    length = len(sound) * 1000 // transcript.RATE
+    placed = {
+        cue: (start + shift, end + shift)
+        for cue, (start, end) in placed.items()
+        # A line shown mostly before the start is the last one of the segment before.
+        if start + end + 2 * shift > 0 and start + shift < length
+    }
+    order = sorted(placed, key=placed.get)
+    moved = retime(pick(data, order), [placed[cue] for cue in order])
+    still = transcript.near_share([placed[cue][0] - times[cue][0] for cue in order]) >= SURE
+    silent = sum(
+        end - start
+        for start, end, text in stretches
+        if len(text) >= 3 and not any(s < end and e > start for s, e in placed.values())
+    )
+    detail = f"{len(order)} of {len(times)} lines fit, {share:.0%} of their words heard on time"
+    if silent >= 1000:
+        detail += f", {silent // 1000} s of speech without a line"
+    return moved, still, detail
 
 
 def in_range(report, limit):
@@ -383,7 +484,7 @@ class Checker:
             return
         # Read everything first. One wrong file can hold the text another episode needs.
         contents = {sub: sub.read_bytes() for sub in found}
-        doubtful, misplaced = [], set()
+        doubtful = []
         for sub in waiting:
             video = found[sub]
             backup = self.backup(sub)
@@ -400,25 +501,25 @@ class Checker:
             elif moved is not None:
                 self.repair(video, sub, moved, describe(report))
             elif (
-                self.whisper and (status := self.ask_whisper(video, sub, contents[sub])) != "unsure"
+                self.whisper
+                and (status := self.ask_whisper(video, sub, found, contents)) != "unsure"
             ):
                 if status == "wrong":
-                    doubtful.append(sub)
-                    misplaced.add(sub)
+                    # The transcript was compared with the whole folder already.
+                    detail = "another episode, and no subtitle in this folder has the words"
+                    self.download(video, sub, detail)
             elif plausible(report):
                 detail = f"seems right, speech too unclear to move it by {describe(report)}"
                 self.record(video, sub, "unsure", detail)
             else:
                 doubtful.append(sub)
-        if not doubtful:
-            return
         owners = {sub: self.owner(found[sub], sub, contents[sub], videos) for sub in doubtful}
         for sub, owner in owners.items():
             video = found[sub]
-            if owner is None and sub not in misplaced:
+            if owner is None:
                 self.record(video, sub, "suspect", "no clear match here or with another video")
                 continue
-            detail = f"belongs to {owner.stem if owner else 'no video in this folder'}"
+            detail = f"belongs to {owner.stem}"
             donor = self.donor(video, sub, found, contents, owners)
             if donor:
                 text, name = donor
@@ -426,19 +527,35 @@ class Checker:
             else:
                 self.download(video, sub, detail)
 
-    def ask_whisper(self, video, sub, data):
-        """Settle a file by its words. The caller handles "wrong" and "unsure"."""
+    def ask_whisper(self, video, sub, found, contents):
+        """Settle a file by its words. Only "wrong" and "unsure" leave work for the caller."""
+        others = [
+            (other.name, text)
+            for other in contents
+            if other.suffix == sub.suffix
+            and other != sub
+            and language(found[other], other) == language(video, sub)
+            # A repaired file may have held lines that another video still needs.
+            for text in {contents[other], self.original(other)}
+        ]
         try:
-            status, moved, detail = by_words(video, sub, data, self.state, self.whisper)
+            status, moved, detail = by_words(
+                video, sub, contents[sub], self.state, self.whisper, others
+            )
         except (subprocess.SubprocessError, LookupError) as error:
             print("transcript failed", json.dumps(sub.name), type(error).__name__, flush=True)
             return "unsure"
-        if status == "off" and self.fix:
+        if moved is None and status in ("wrong", "unsure"):
+            return status
+        if moved is not None and self.fix:
             self.replace(sub, moved)
             status = "fixed"
-        if status not in ("wrong", "unsure"):
-            self.record(video, sub, status, detail)
-        return status
+        self.record(video, sub, status, detail)
+        return "settled"
+
+    def original(self, sub):
+        backup = self.backup(sub)
+        return backup.read_bytes() if backup.exists() else b""
 
     def fit(self, video, name, data):
         """The moved subtitle when it clearly belongs to this video."""
