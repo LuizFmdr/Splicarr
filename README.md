@@ -23,7 +23,7 @@ cd Splicarr
 
 ## First run with the web interface
 
-For a new installation, start in dry run and connect the apps from the browser. The optional interface is a private, single-administrator development service. It uses [Python’s built-in HTTP server](https://docs.python.org/3/library/http.server.html) and [HTTP Basic authentication](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Authentication). Keep it on loopback or behind a trusted HTTPS reverse proxy. Do not expose the HTTP port to the internet or send passwords over an untrusted network.
+For a new installation, start in dry run and connect the apps from the browser. The optional interface is a private, single-administrator development service. It uses [Python’s built-in HTTP server](https://docs.python.org/3/library/http.server.html) and a login page like Sonarr and Radarr. Signing in sets an HttpOnly session cookie, which lasts until the browser closes, or 30 days with **Remember me**. Sessions are kept in memory, so a restart signs everyone out. Keep it on loopback or behind a trusted HTTPS reverse proxy. Do not expose the HTTP port to the internet or send passwords over an untrusted network.
 
 Create separate, private directories outside this checkout for keys, state and staging. Create a plain file named `web` in the keys directory containing a unique, randomly generated password of at least 12 printable ASCII characters. Give the container user read access to that file and downloads and write access to state and staging. Adapt these paths and the user to your system.
 
@@ -39,7 +39,7 @@ docker run -d --name splicarr \
   -v /srv/media/staging:/stage:rw splicarr:local
 ```
 
-1. Open [Splicarr](http://127.0.0.1:8790/) locally. Sign in as `admin` with the password from the file. Restart after changing that file.
+1. Open [Splicarr](http://127.0.0.1:8790/) locally. Sign in as `admin` with the password from the file. **Log out** is at the top right. Restart after changing that file.
 2. In **Settings → Connect**, choose Sonarr or Radarr. Enter the base URL, API key and both path mappings. **Test** checks the app identity and credentials using its status endpoint. **Save** applies changes at the next poll. Use **Show Advanced** to restrict client names.
 3. Visit **Activity → Queue** to follow releases from download to import, running jobs first. Blu-ray downloads appear as soon as Sonarr or Radarr lists them, with progress and time left. Splicarr goes by the release name and quality until the download finishes, so they show as labelled or possible discs. Downloads that are clearly something else, such as WEB-DL or x264 releases, are left out. Select a title to see the playlist mapping. **Review** lists dry-run plans to approve and held jobs. When only the match is unclear, **Choose** lets you pick the playlist for the movie or for each episode. **History** shows completed live jobs. **System → Status** reports worker health, staging space and poll results.
 4. In **Settings → General**, review the reserve and advanced polling options. After checking the plans, choose **Approve** in **Review** for each existing download you want imported. Then clear **Dry Run**, click **Save Changes** and confirm to enable live processing. A settings change does not interrupt work already running.
