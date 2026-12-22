@@ -669,6 +669,63 @@ class WorkerTests(unittest.TestCase):
             targets = held.exception.choices["targets"]
             self.assertEqual([t["name"][-6:] for t in targets], names)
 
+    def ambiguous_season(self):
+        make_pl(self.bd, 1, (1, 1400))
+        make_pl(self.bd, 2, (2, 1400))
+        make_pl(self.bd, 3, (3, 1400))
+        self.row.update(title="Series.S01", seriesId=2, seasonNumber=1)
+        self.rows.append(self.row)
+        catalog = [
+            {"id": n, "episodeNumber": n, "seasonNumber": 1, "hasFile": n == 1} for n in (1, 2, 3)
+        ]
+        series = {"title": "Series", "runtime": 24, "seriesType": "standard"}
+        answers = {"series/2": series, "episode": catalog}
+        self.tv.api = Mock(side_effect=lambda e, b=None, **p: answers.get(e) or self.api(e, b, **p))
+        return series, catalog
+
+    def test_season_suggestions_skip_existing_files_without_shifting(self):
+        self.ambiguous_season()
+        names = {"Series - S01E02": "00002.mpls", "Series - S01E03": "00003.mpls"}
+        dry = replace(self.cfg, dry_run=True)
+        held = worker.poll(self.tv, dry, Mock())[0]
+        self.assertEqual(held["status"], "review")
+        self.assertNotIn("items", held)
+        shown = {k: Path(v).name for k, v in held["choices"]["suggested"].items()}
+        self.assertEqual(shown, names)
+        # A live hold keeps the same suggestion and imports nothing by itself.
+        self.rows.remove(self.row)
+        worker.poll(self.tv, self.cfg, Mock())
+        self.rows.append(self.row)
+        for _ in range(2):
+            worker.poll(self.tv, self.cfg, Mock())
+        live = json.loads(next(self.cfg.state.glob("sonarr-*.json")).read_text())
+        self.assertEqual(live["status"], "review")
+        self.assertEqual(live["choices"], held["choices"])
+        self.assertNotIn("picks", live)
+        self.assertFalse(self.posts)
+        self.convert.assert_not_called()
+
+    def test_no_suggestions_for_movies_single_episodes_or_unknown_runtime(self):
+        make_pl(self.bd, 2, (2, 5999))
+        with self.assertRaises(worker.Review) as held:
+            worker.plan(self.app, [self.row], self.cfg)
+        self.assertNotIn("suggested", held.exception.choices)
+        series, _ = self.ambiguous_season()
+        for title, runtime in (("Series.S01E02", 24), ("Series.S01", 0)):
+            series["runtime"] = runtime
+            row = dict(self.row, title=title, episodeId=2)
+            with self.subTest(title=title), self.assertRaises(worker.Review) as held:
+                worker.plan(self.tv, [row], self.cfg)
+            self.assertTrue(held.exception.choices["playlists"])
+            self.assertNotIn("suggested", held.exception.choices)
+
+    def test_new_suggestion_keeps_the_revision_of_the_same_options(self):
+        old = {"id": "sonarr-a", "choices": {"targets": [], "playlists": [{"cut": "a"}]}}
+        new = {**old, "choices": {**old["choices"], "suggested": {"E1": "a"}, "mismatch": ["x"]}}
+        self.assertEqual(worker.revision(old), worker.revision(new))
+        new["choices"]["playlists"] = [{"cut": "b"}]
+        self.assertNotEqual(worker.revision(old), worker.revision(new))
+
     def test_episode_choice_must_still_match_the_catalog_and_queue(self):
         make_pl(self.bd, 2, (2, 5999))
         row = dict(self.row, title="Series.S01E01", seriesId=2, seasonNumber=1, episodeId=11)

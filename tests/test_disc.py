@@ -80,6 +80,87 @@ class Tests(unittest.TestCase):
         with self.assertRaises(disc.Review):
             disc.episodes(self.bd, 24)
 
+    def suggest(self, discs, episodes, targets=None, runtime=24, hint=2):
+        catalog = [
+            {"seasonNumber": 2, "episodeNumber": n, "id": 100 + n} for n in range(1, episodes + 1)
+        ]
+        offered = [{"name": f"E{n}", "episode": 100 + n} for n in targets or range(1, episodes + 1)]
+        found = disc.suggest(offered, discs, catalog, hint, runtime, self.root)
+        short = {
+            name: "/".join(Path(p).relative_to(self.root).parts[::3])
+            for name, p in found.get("suggested", {}).items()
+        }
+        return short, found.get("mismatch", [])
+
+    def season(self):
+        """Two ambiguous discs whose path order is the reverse of their numbers."""
+        first = self.root / "Z_S2_D1" / "BDMV"
+        second = self.root / "A_S2_D2" / "BDMV"
+        for bd in (first, second):
+            make_pl(bd, 2, (2, 1400))
+            make_pl(bd, 1, (1, 1008), (9, 5))
+            make_pl(bd, 3, (1, 1008), (9, 5), (2, 1400))
+            make_pl(bd, 4, (4, 1007))
+            make_pl(bd, 5, (5, 1873))
+            make_pl(bd, 6, (2, 1400))
+            make_pl(bd, 7, (7, 1400)).write_bytes(b"MPLS")
+        return [second, first]
+
+    def test_suggestions_follow_disc_and_playlist_order(self):
+        found, mismatch = self.suggest(self.season(), 4)
+        self.assertEqual(
+            found,
+            {
+                "E1": "Z_S2_D1/00001.mpls",
+                "E2": "Z_S2_D1/00002.mpls",
+                "E3": "A_S2_D2/00001.mpls",
+                "E4": "A_S2_D2/00002.mpls",
+            },
+        )
+        self.assertEqual(mismatch, [])
+
+    def test_suggestions_align_with_the_full_season(self):
+        found, mismatch = self.suggest(self.season(), 4, targets=[2, 4])
+        self.assertEqual(found, {"E2": "Z_S2_D1/00002.mpls", "E4": "A_S2_D2/00002.mpls"})
+        self.assertEqual(mismatch, [])
+
+    def test_suggestions_use_the_only_play_all(self):
+        make_pl(self.bd, 1, (1, 1400))
+        make_pl(self.bd, 2, (2, 1400))
+        make_pl(self.bd, 3, (3, 1400))
+        make_pl(self.bd, 4, (2, 1400), (1, 1400))
+        make_pl(self.bd, 5, (5, 1400)).write_bytes(b"MPLS")
+        played = {"E1": "Title_S2_D1/00002.mpls", "E2": "Title_S2_D1/00001.mpls"}
+        self.assertEqual(self.suggest([self.bd], 2), (played, []))
+        # Two different orders settle nothing, so playlist numbers decide.
+        make_pl(self.bd, 6, (1, 1400), (2, 1400))
+        numbered = {f"E{n}": f"Title_S2_D1/0000{n}.mpls" for n in (1, 2, 3)}
+        self.assertEqual(self.suggest([self.bd], 3), (numbered, []))
+
+    def test_suggestions_report_a_different_count(self):
+        discs = self.season()
+        found, mismatch = self.suggest(discs, 3)
+        self.assertEqual(list(found), ["E1", "E2", "E3"])
+        self.assertEqual(mismatch, ["season 2: 4 likely playlists for 3 episodes"])
+        found, mismatch = self.suggest(discs, 6)
+        self.assertEqual(list(found), ["E1", "E2", "E3", "E4"])
+        self.assertEqual(len(set(found.values())), 4)
+        self.assertEqual(mismatch, ["season 2: 4 likely playlists for 6 episodes"])
+
+    def test_no_suggestions_without_a_reliable_order(self):
+        discs = self.season()
+        nothing = ({}, [])
+        for runtime in (None, 0):
+            self.assertEqual(self.suggest(discs, 4, runtime=runtime), nothing)
+        self.assertEqual(self.suggest(discs, 4, hint=3), nothing)
+        self.assertEqual(self.suggest(discs[:1], 2), nothing)
+        unlabelled = self.root / "Bonus" / "BDMV"
+        make_pl(unlabelled, 1, (1, 1400))
+        self.assertEqual(self.suggest([*discs, unlabelled], 5), nothing)
+        catalog = [{"seasonNumber": 2, "episodeNumber": n, "id": n} for n in (1, 3)]
+        targets = [{"name": "E1", "episode": 1}]
+        self.assertEqual(disc.suggest(targets, discs, catalog, 2, 24, self.root), {})
+
     def test_reject_unsafe_paths(self):
         remote = Path("/incoming")
         for path in ("/incoming", "/elsewhere", "/incoming/../elsewhere", "relative"):

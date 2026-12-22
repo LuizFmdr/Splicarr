@@ -210,9 +210,23 @@ function pending(j) {
 const clock = (s) =>
   [s / 3600, (s / 60) % 60, s % 60].map((n) => String(Math.floor(n)).padStart(2, "0")).join(":");
 function picker(j) {
-  const { names, playlists, picks } = j.choices;
+  const { names, playlists, picks, suggested, mismatch } = j.choices;
+  // The server sends no suggestion once there are saved picks.
+  const selected = { ...suggested, ...picks };
   return (
-    '<div class="detail"><strong>Choose playlists</strong><p>Compare the lengths with your disc. Titles left empty are not imported.</p></div>' +
+    '<div class="detail"><strong>Choose playlists</strong><p>Compare the lengths with your disc. Titles left empty are not imported.</p>' +
+    (Object.keys(suggested).length
+      ? "<p>The selections below are suggestions based on disc order. Check each one and change or clear any that are wrong. Nothing is submitted until you press Choose.</p>"
+      : "") +
+    mismatch
+      .map(
+        (m) =>
+          '<p class="warn">' +
+          esc(cap(m)) +
+          ". The suggested order may be shifted, so check every title.</p>",
+      )
+      .join("") +
+    "</div>" +
     names
       .map(
         (name) =>
@@ -228,12 +242,13 @@ function picker(j) {
                 '<option value="' +
                 esc(p.playlist) +
                 '"' +
-                (picks[name] === p.playlist ? " selected" : "") +
+                (selected[name] === p.playlist ? " selected" : "") +
                 ">" +
                 esc(clock(p.seconds) + " · " + file + " · " + disc.split("/").pop()) +
                 " · " +
                 p.clips +
                 (p.clips === 1 ? " clip" : " clips") +
+                (suggested[name] === p.playlist ? " · Suggested" : "") +
                 "</option>"
               );
             })

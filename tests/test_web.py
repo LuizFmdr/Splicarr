@@ -315,3 +315,51 @@ class InterfaceTests(unittest.TestCase):
         self.request("/api/jobs", {**changed, "action": "undo"})
         self.request("/api/jobs", update, expected=400)
         self.assertEqual(self.request("/api/state")["jobs"][0]["choices"]["picks"], {})
+
+    def test_saved_picks_replace_suggestions(self):
+        self.request("/api/settings", {"revision": 0, "changes": self.app})
+        first, second = names = ["Show - S01E01", "Show - S01E02"]
+        held = {
+            "id": "sonarr-a",
+            "status": "review",
+            "label": "Example",
+            "identity": ["original"],
+            "choices": {
+                "targets": [{"name": n, "target": 5, "episode": i} for i, n in enumerate(names)],
+                "playlists": [
+                    {"playlist": f"/downloads/{n}", "seconds": 60, "clips": 1, "cut": n}
+                    for n in "abc"
+                ],
+            },
+        }
+        preview = self.state / "sonarr.preview.json"
+
+        def shown():
+            job = self.request("/api/state")["jobs"][0]
+            return job, [job["choices"][k] for k in ("picks", "suggested", "mismatch")]
+
+        # Records written before suggestions existed stay usable.
+        preview.write_text(json.dumps([held]))
+        self.assertEqual(shown()[1], [{}, {}, []])
+        guess = {first: "/downloads/a", second: "/downloads/b"}
+        held["choices"].update(suggested=guess, mismatch=["season 1: 3 likely"])
+        preview.write_text(json.dumps([held]))
+        job, state = shown()
+        self.assertEqual(state, [{}, guess, ["season 1: 3 likely"]])
+        self.assertFalse((self.state / "requests").exists())
+        self.request("/api/jobs", {**job, "action": "choose", "picks": {}}, expected=400)
+
+        picks = {first: "/downloads/c"}
+        self.request("/api/jobs", {**job, "action": "choose", "picks": picks})
+        request = self.state / "requests/sonarr-a.json"
+        saved = json.loads(request.read_text())
+        self.assertEqual([i["playlist"] for i in saved["items"]], ["/downloads/c"])
+        self.assertEqual(shown()[1], [picks, {}, []])
+        # A later preview with another suggestion does not disturb the pending choice.
+        held["choices"]["suggested"] = {second: "/downloads/a"}
+        preview.write_text(json.dumps([held]))
+        self.assertEqual(shown()[1], [picks, {}, []])
+        request.unlink()
+        preview.unlink()
+        (self.state / "sonarr-a.json").write_text(json.dumps({**held, "picks": saved["items"]}))
+        self.assertEqual(shown()[1], [picks, {}, []])
