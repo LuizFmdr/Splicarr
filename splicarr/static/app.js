@@ -21,9 +21,11 @@ const paths = {
   filter: "M3 4h18l-7 8v6l-4 2v-8z",
   clock: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2",
   next: "M9 6l6 6-6 6",
+  undo: "M8 5 3 10l5 5M3 10h11a5 5 0 0 1 0 10h-3",
   connect: "M7 4v5m10-5v5M4 9h16v2a8 8 0 0 1-16 0ZM12 19v3",
 };
-const icon = (n) => '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + paths[n] + '"/></svg>';
+const icon = (n) =>
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + paths[n] + '"/></svg>';
 const esc = (v) =>
   String(v ?? "")
     .replaceAll("&", "&amp;")
@@ -60,7 +62,7 @@ let data,
   order = "updated",
   reverse = true,
   toastTimer,
-  loading = false;
+  loading = null;
 const dry = () => data.values.DRY_RUN.toLowerCase() === "true";
 const locked = (k) => data.locked.includes(k);
 const route = () => location.hash.slice(1) || "activity/queue";
@@ -168,34 +170,41 @@ function popup(title, body, actions = "") {
   modal.showModal();
 }
 const actions = {
-  approve: ["check", "Approve", "Approved"],
-  retry: ["refresh", "Retry", "Requested"],
-  choose: ["check", "Choose", "Chosen"],
+  approve: ["check", "Approve", "Approved", "approval"],
+  retry: ["refresh", "Retry", "Retry queued", "retry"],
+  choose: ["check", "Choose", "Chosen", "playlist choice"],
 };
+function actionButton(j, name, ico, label, spoken = label) {
+  return (
+    '<button class="btn" data-act="' +
+    name +
+    '" aria-label="' +
+    esc(spoken + " " + j.label) +
+    '">' +
+    icon(ico) +
+    label +
+    "</button>"
+  );
+}
 function action(j) {
+  if (j.request)
+    return actionButton(j, "undo", "undo", "Undo", "Undo " + actions[j.request][3] + " for");
   const name =
     j.preview && j.status === "planned"
       ? "approve"
       : !j.preview && j.status === "review"
         ? "retry"
         : "";
-  if (!name) return "";
-  return actionButton(j, name);
+  return name ? actionButton(j, name, ...actions[name].slice(0, 2)) : "";
 }
-function actionButton(j, name) {
-  const [ico, label, sent] = actions[name];
-  const active = j.request === name;
+function pending(j) {
   return (
-    '<button class="btn" data-act="' +
-    name +
-    '" aria-label="' +
-    esc((active ? sent : label) + " " + j.label) +
-    '"' +
-    (j.request && name !== "choose" ? " disabled" : "") +
-    ">" +
-    icon(ico) +
-    (active ? sent : label) +
-    "</button>"
+    '<div class="detail pending"><strong>' +
+    icon("clock") +
+    actions[j.request][2] +
+    " · Not started</strong><p>" +
+    (dry() ? "This runs once Dry Run is off." : "This runs when the worker reaches it.") +
+    " Undo withdraws the decision while it is still waiting. It cannot stop an import that has already started.</p></div>"
   );
 }
 const clock = (s) =>
@@ -236,7 +245,8 @@ function picker(j) {
   );
 }
 async function act(j, button) {
-  const choosing = button.dataset.act === "choose";
+  const name = button.dataset.act;
+  const choosing = name === "choose";
   const picks = {};
   if (choosing) {
     for (const el of modal.querySelectorAll("[data-pick]"))
@@ -253,21 +263,32 @@ async function act(j, button) {
   try {
     const r = await api("jobs", {
       id: j.id,
-      revision: j.revision,
-      action: button.dataset.act,
-      items: j.items,
-      ...(choosing && { picks }),
+      action: name,
+      ...(name === "undo"
+        ? { requestId: j.requestId }
+        : {
+            revision: j.revision,
+            items: j.items,
+            ...(choosing && { picks, requestId: j.requestId }),
+          }),
     });
-    if (modal.open) modal.close();
-    await load();
+    await reload();
     message(r.message);
   } catch (e) {
-    if (modal.open) modal.close();
+    // A refused decision is usually stale. Show what the worker did with it.
+    await reload();
     button.disabled = false;
     message(e.message, true);
   }
 }
+async function reload() {
+  if (modal.open) modal.close();
+  // A refresh already under way may predate this decision.
+  await loading;
+  await load();
+}
 function detail(j) {
+  const picking = j.choices && (!j.request || j.request === "choose");
   popup(
     j.label,
     '<div class="detail">' +
@@ -278,6 +299,7 @@ function detail(j) {
       cap(j.status) +
       (j.reason ? '<p class="warn">' + esc(j.reason) + "</p>" : "") +
       "</div>" +
+      (j.request ? pending(j) : "") +
       j.items
         .map(
           (i) =>
@@ -295,17 +317,19 @@ function detail(j) {
             "</div>",
         )
         .join("") +
-      (j.choices ? picker(j) : "") +
-      (j.status === "review"
-        ? j.preview
-          ? "<p>Dry runs check this release again at every poll.</p>"
-          : "<p>Check the importing app’s history first. Retry matches the release again, reuses a finished MKV and never replaces a library file.</p>"
-        : j.status === "planned"
-          ? "<p>Approve this exact plan to run it once Dry Run is off.</p>"
-          : ""),
+      (picking ? picker(j) : "") +
+      (j.request
+        ? ""
+        : j.status === "review"
+          ? j.preview
+            ? "<p>Dry runs check this release again at every poll.</p>"
+            : "<p>Check the importing app’s history first. Retry matches the release again, reuses a finished MKV and never replaces a library file.</p>"
+          : j.status === "planned"
+            ? "<p>Approve this exact plan to run it once Dry Run is off.</p>"
+            : ""),
     '<span class="push"></span><button class="btn" data-close>Close</button>' +
       action(j) +
-      (j.choices ? actionButton(j, "choose") : ""),
+      (picking ? actionButton(j, "choose", "check", j.request ? "Update Choice" : "Choose") : ""),
   );
   modal.querySelectorAll("[data-act]").forEach((el) => (el.onclick = () => act(j, el)));
 }
@@ -381,7 +405,9 @@ function rows() {
     "<th></th></tr></thead><tbody>" +
     list
       .map((j, n) => {
-        const [ico, color, label] = badges[j.status] || ["clock", "", j.status];
+        const [ico, color, label] = j.request
+          ? ["clock", "", actions[j.request][2]]
+          : badges[j.status] || ["clock", "", j.status];
         const hint = j.reason || j.items[0]?.name || "";
         return (
           '<tr><td class="title"><button data-job="' +
@@ -404,19 +430,20 @@ function rows() {
           icon(ico) +
           esc(label) +
           "</span>" +
-          (j.preview && j.status !== "planned" ? "<small>Preview</small>" : "") +
+          (j.request
+            ? "<small>Not started</small>"
+            : j.preview && j.status !== "planned"
+              ? "<small>Preview</small>"
+              : "") +
           '</td><td class="time muted">' +
           when(j.updated) +
-          '</td><td class="' + (page === "review" ? "actions" : "") + '">' +
+          '</td><td class="' +
+          (page === "review" ? "actions" : "") +
+          '">' +
           (page !== "review"
             ? ""
-            : j.choices
-              ? '<button class="btn" data-job="' +
-                n +
-                '">' +
-                icon("check") +
-                (j.request === "choose" ? "Chosen" : "Choose") +
-                "</button>"
+            : j.choices && !j.request
+              ? '<button class="btn" data-job="' + n + '">' + icon("check") + "Choose</button>"
               : '<span data-row="' + n + '">' + action(j) + "</span>") +
           '<button data-job="' +
           n +
@@ -722,9 +749,10 @@ function status() {
       .join("") +
     "</dl></fieldset>";
 }
-async function load(notify = false) {
-  if (loading) return;
-  loading = true;
+function load(notify = false) {
+  return (loading ??= refresh(notify).finally(() => (loading = null)));
+}
+async function refresh(notify) {
   try {
     const fresh = await api("state");
     if (!dirty && !modal.open) {
@@ -734,8 +762,6 @@ async function load(notify = false) {
     }
   } catch (e) {
     message("Could not refresh Splicarr. " + e.message, true);
-  } finally {
-    loading = false;
   }
 }
 window.addEventListener("hashchange", () => {

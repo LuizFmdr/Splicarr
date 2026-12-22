@@ -511,6 +511,22 @@ footer .push {
   padding: 14px 0;
   border-top: 1px solid var(--line);
 }
+.detail.pending {
+  border: 1px solid #424852;
+  border-left: 3px solid var(--amber);
+  border-radius: 4px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+}
+.pending strong {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.pending svg {
+  width: 16px;
+  height: 16px;
+}
 .detail p {
   font-size: 13px;
 }
@@ -618,6 +634,7 @@ dd {
   }
   .optional,
   .actions [data-job]:not(.btn),
+  .actions .btn svg,
   td .app span {
     display: none;
   }

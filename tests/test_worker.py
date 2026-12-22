@@ -369,6 +369,35 @@ class WorkerTests(unittest.TestCase):
         report = worker.poll(self.app, replace(self.cfg, dry_run=True), Mock())
         self.request("approve", items=report[0]["items"], identity=report[0]["identity"])
 
+    def queue_approval(self):
+        dry = replace(self.cfg, dry_run=True)
+        self.rows.append(self.row)
+        worker.poll(self.app, dry, Mock())
+        job = next(web.jobs(dry))
+        web.act({**job, "action": "approve"})
+        return next(web.jobs(dry))
+
+    def test_undo_before_live_poll_keeps_existing_release_excluded(self):
+        queued = self.queue_approval()
+        web.act({**queued, "action": "undo"})
+        self.poll()
+        self.assertFalse(self.posts)
+        self.assertFalse(list(self.cfg.state.glob("radarr-*.json")))
+
+    def test_crash_after_acceptance_cannot_offer_undo_or_replay(self):
+        queued = self.queue_approval()
+        with patch.object(Path, "unlink", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.poll()
+        self.assertEqual(self.job()["lastRequestId"], queued["requestId"])
+        self.assertTrue(list((self.cfg.state / "requests").glob("*.json")))
+        with self.assertRaisesRegex(ValueError, "no longer pending"):
+            web.act({**queued, "action": "undo"})
+        self.poll()
+        self.poll()
+        self.assertFalse(list((self.cfg.state / "requests").glob("*.json")))
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertEqual(len(self.posts), 1)
+
     def test_approved_plan_runs_despite_the_baseline(self):
         self.approve()
         worker.poll(self.app, replace(self.cfg, dry_run=True), Mock())
@@ -538,6 +567,44 @@ class WorkerTests(unittest.TestCase):
         self.poll()
         self.assertIn("command failed", self.job()["reason"])
         self.app.api.side_effect = self.api
+
+    def test_undo_during_import_check_prevents_retry(self):
+        self.fail_chosen_import()
+        held = self.job()
+        web.act({**next(web.jobs(self.cfg)), "action": "retry"})
+        queued = next(web.jobs(self.cfg))
+
+        def cancel_during_check():
+            web.act({**queued, "action": "undo"})
+            return False
+
+        with patch.object(self.app, "importing", side_effect=cancel_during_check) as check:
+            self.poll()
+            check.assert_called_once()
+        self.poll()
+        self.assertEqual(self.job(), held)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_updated_choice_survives_an_in_flight_worker_check(self):
+        self.fail_chosen_import()
+        held = next(web.jobs(self.cfg))
+        name = held["choices"]["names"][0]
+        old = held["choices"]["picks"][name]
+        web.act({**held, "action": "choose", "picks": {name: old}})
+        queued = next(web.jobs(self.cfg))
+
+        def change_during_check():
+            web.act({**queued, "action": "choose", "picks": {name: str(self.pl)}})
+            return False
+
+        with patch.object(self.app, "importing", side_effect=change_during_check):
+            self.poll()
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(next(web.jobs(self.cfg))["choices"]["picks"][name], str(self.pl))
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertEqual(self.convert.call_args.args[0], self.pl)
+        self.assertEqual(len(self.posts), 2)
 
     def test_retry_chosen_import_reuses_only_the_validated_file(self):
         self.fail_chosen_import()
