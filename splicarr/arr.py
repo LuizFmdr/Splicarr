@@ -2,10 +2,12 @@
 
 import json
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
-from .disc import Review, StaleSelection, choices, movie, require, season_map
+from .disc import Review, StaleSelection, choices, movie, parse, require, season_map
 
 NOT_DISC = re.compile(
     r"(?i)\b(remux|x26[45]|xvid|divx|(bd|br|dvd)-?rip)\b|\.(mkv|mp4|m4v|avi|ts|m2ts|wmv)$"
@@ -81,7 +83,50 @@ class Arr:
             require(q["pageSize"] > 0 and q["records"], "incomplete queue page")
             page += 1
 
-    def plan(self, entries, discs, root, picks=None):
+    def raw_file(self, target, number):
+        """The movie's current file if it is still this raw import and not, say, an upgrade."""
+        file = self.existing({"target": target})
+        if file and str(file["id"]) == str(number) and file["path"].lower().endswith(".m2ts"):
+            return {key: file[key] for key in ("id", "path", "size")}
+        return None
+
+    def raw_import(self, event):
+        """Describe the bare disc stream behind a history event while it is the library file."""
+        data = event.get("data") or {}
+        stream = Path(data.get("droppedPath") or "")
+        clients = self.endpoint.clients
+        if (
+            event.get("eventType") != "downloadFolderImported"
+            or not event.get("downloadId")
+            or stream.suffix.lower() != ".m2ts"
+            or stream.parts[-3:-1] != ("BDMV", "STREAM")
+            or not stream.is_relative_to(self.endpoint.downloads)
+            or (clients and data.get("downloadClientName") not in clients)
+        ):
+            return None
+        try:
+            file = self.raw_file(event["movieId"], data.get("fileId"))
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+            file = None  # One movie that is gone must not hide the imports after it.
+        if not file:
+            return None
+        release = stream.parents[2]
+        return {
+            "clip": stream.stem,
+            "file": file,
+            # The queue no longer lists the download. This stands in for its row.
+            "row": {
+                "title": release.name,
+                "movieId": event["movieId"],
+                "outputPath": str(release),
+                "downloadClient": data.get("downloadClientName"),
+                "downloadId": event["downloadId"],
+            },
+        }
+
+    def plan(self, entries, discs, root, picks=None, raw=None):
         ids = {e.get(self.id_field) for e in entries}
         require(
             len(ids) == 1 and None not in ids and 0 not in ids, "missing or mixed library match"
@@ -92,17 +137,26 @@ class Arr:
         if not self.tv:
             details = self.api(f"movie/{target}")
             require(
-                details.get("hasFile") is False and not details.get("movieFile"),
+                raw or (details.get("hasFile") is False and not details.get("movieFile")),
                 "existing movie protected",
             )
             item = {"target": target, "name": safe(details["title"]) + f" ({details['year']})"}
+            if raw:
+                item["replaces"] = raw["file"]
             if picks:
                 if len(picks) != 1 or picks[0]["name"] != item["name"]:
                     raise StaleSelection("movie changed")
+                if picks[0].get("replaces") != item.get("replaces"):
+                    raise StaleSelection("library file changed since this decision")
                 return picks
             try:
                 require(len(discs) == 1, "multiple movie discs")
-                return [{**item, "playlist": str(movie(discs[0], details["runtime"]))}]
+                playlist = movie(discs[0], details["runtime"])
+                require(
+                    not raw or raw["clip"] in {clip for clip, _, _ in parse(playlist)},
+                    "the raw import is not part of the matching playlist",
+                )
+                return [{**item, "playlist": str(playlist)}]
             except Review as error:
                 error.choices = choices([item], discs, details["runtime"])
                 raise
