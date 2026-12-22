@@ -97,7 +97,8 @@ def main():
     with (state / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if port:
-            password = path("WEB_PASSWORD_FILE", "/keys/web").read_text().strip()
+            file = path("WEB_PASSWORD_FILE", "/keys/web")
+            password = (os.getenv("WEB_PASSWORD") or file.read_text()).strip()
             server = Server((os.getenv("WEB_BIND", "127.0.0.1"), port), password, wake, errors)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             print("Splicarr UI listening on port", port)
