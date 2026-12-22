@@ -64,8 +64,9 @@ def stage(job, cfg):
         return "importing", None
     item = left[0] if left else {}
     try:
-        # Anything but a finished MKV is still being written.
-        files = [f for f in (cfg.stage / job["id"]).iterdir() if f.suffix != ".mkv"]
+        # Anything but a finished MKV is still being written. DVDs also fill a folder of parts.
+        found = (cfg.stage / job["id"]).rglob("*")
+        files = [f for f in found if f.is_file() and f.suffix != ".mkv"]
         written = sum(f.stat().st_size for f in files)
     except FileNotFoundError:
         files = []

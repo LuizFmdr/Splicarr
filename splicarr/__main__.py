@@ -57,7 +57,7 @@ def status(state, review_only):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Splicarr Blu-ray playlist worker")
+    parser = argparse.ArgumentParser(description="Splicarr Blu-ray and DVD worker")
     parser.add_argument(
         "command",
         nargs="?",
