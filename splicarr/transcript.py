@@ -252,25 +252,29 @@ def arrange(times, cues, heard):
     return placed
 
 
-def on_time(server, sound, lines, language):
+def said_when_shown(server, sound, lines, language, shift=0):
     """Listen only while a sample of lines is shown, and count their words that are said then.
 
-    Returns that share and how far all lines should move for the best result. Of five
-    episodes, right times gave 0.72 to 0.82 and times two seconds off at most 0.34.
+    Of five episodes, right times gave 0.72 to 0.82 and times two seconds off at most 0.34.
     """
     lines = [line for line in lines if len(line[2]) >= 4]
     lines = lines[:: len(lines) // 20 + 1]
     if len(lines) < 5:
-        return 0, 0
-    shares = {}
-    for shift in (0, -NEAR, NEAR):
-        spans = [(max(0, start + shift), end + shift) for start, end, _ in lines]
-        said = [set(text) for _, text in hear(server, sound, spans, language)]
-        found = [
-            sum(word in near for word in text) / len(text)
-            for (*_, text), near in zip(lines, said, strict=True)
-        ]
-        shares[shift] = statistics.mean(found)
+        return 0
+    spans = [(max(0, start + shift), end + shift) for start, end, _ in lines]
+    said = [set(text) for _, text in hear(server, sound, spans, language)]
+    return statistics.mean(
+        sum(word in near for word in text) / len(text)
+        for (*_, text), near in zip(lines, said, strict=True)
+    )
+
+
+def on_time(server, sound, lines, language):
+    """The best share of words said when shown, and how far all lines should move for it."""
+    shares = {
+        shift: said_when_shown(server, sound, lines, language, shift)
+        for shift in (0, -NEAR, NEAR)
+    }
     # Captions often run slightly late, so only a clear gain is a reason to move them.
     best = max(shares, key=lambda shift: shares[shift] - 0.1 * (shift != 0))
     return shares[best], best

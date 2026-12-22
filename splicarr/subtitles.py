@@ -273,12 +273,31 @@ def by_words(video, sub, data, state, server, others=()):
             later[0] > start - transcript.REACH for (start, _), later in pairwise(moved)
         )
         if whole and after >= SURE and after >= before + 0.1:
+            moved = retime(data, moved)
+            if not better(server, sound, tag, data, moved):
+                return "unsure", None, ""
             detail = f"by transcript, lines in sync {before:.0%} to {after:.0%}"
-            return "off", retime(data, moved), detail
+            return "off", moved, detail
     moved, still, detail = by_segments(server, sound, tag, spans, heard, data)
-    if moved is None:
+    if still:
+        return "ok", None, ""
+    if moved is None or not better(server, sound, tag, data, moved):
         return "unsure", None, ""
-    return ("ok", None, "") if still else ("off", moved, detail)
+    return "off", moved, detail
+
+
+def better(server, sound, tag, old, new):
+    """Whether clearly more words are said while they are shown than before the move.
+
+    Loose captions can look off by their anchors although every line is shown in time.
+    """
+    was, now = (
+        transcript.said_when_shown(
+            server, sound, [(*t, text) for t, (_, text) in zip(cues(d), said_lines(d))], tag
+        )
+        for d in (old, new)
+    )
+    return now >= was + 0.05
 
 
 def by_segments(server, sound, tag, spans, heard, data):

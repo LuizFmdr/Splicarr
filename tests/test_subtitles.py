@@ -316,6 +316,12 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(status, "off")
         self.assertLessEqual(self.error(moved), 100)
 
+    def test_a_move_that_is_not_heard_better_is_dropped(self):
+        late = self.subtitle([s + 1500 for s in self.starts])
+        self.assertEqual(self.ask(late)[0], "off")
+        with patch.object(transcript, "said_when_shown", side_effect=[0.68, 0.60]):
+            self.assertEqual(self.ask(late), ("unsure", None, ""))
+
     def test_other_frame_rate_with_a_jump(self):
         fast = [round(s * 25 / 24) + 7000 * (n > 60) for n, s in enumerate(self.starts)]
         status, moved, _ = self.ask(self.subtitle(fast))
