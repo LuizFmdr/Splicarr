@@ -14,6 +14,7 @@ import time
 import urllib.parse
 import urllib.request
 from contextlib import closing
+from itertools import pairwise
 from pathlib import Path
 
 from . import transcript
@@ -267,7 +268,11 @@ def by_words(video, sub, data, state, server, others=()):
         if before >= SURE:
             return "ok", None, ""
         after, moved = transcript.follow(times, anchors)
-        if after >= SURE and after >= before + 0.1:
+        # A long jump back means that the lines before it belong to a segment that is missing.
+        whole = all(
+            later[0] > start - transcript.REACH for (start, _), later in pairwise(moved)
+        )
+        if whole and after >= SURE and after >= before + 0.1:
             detail = f"by transcript, lines in sync {before:.0%} to {after:.0%}"
             return "off", retime(data, moved), detail
     moved, still, detail = by_segments(server, sound, tag, spans, heard, data)

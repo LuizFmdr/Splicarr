@@ -347,6 +347,17 @@ class TranscriptTests(unittest.TestCase):
         self.assertIn("110 of 130 lines fit", detail)
         self.assertIn("15 s of speech without a line", detail)
 
+    def test_a_segment_missing_in_the_middle_is_not_squeezed_in(self):
+        extra = [f"zz{n} yy{n} xx{n} ww{n}" for n in range(12)]
+        late = [s + 48000 for s in self.starts[60:]]
+        between = [240000 + 4000 * n for n in range(12)]
+        data = self.subtitle(
+            self.starts[:60] + between + late, self.lines[:60] + extra + self.lines[60:]
+        )
+        status, moved, _ = self.ask(data)
+        self.assertEqual(status, "off")
+        self.check_places(moved, range(120))
+
     def test_right_lines_are_cut_out_of_another_subtitle(self):
         # Each subtitle covers three cartoons, and this video is the second one of the other.
         wrong = self.subtitle(self.starts, [f"zz{n} yy{n} xx{n} ww{n}" for n in range(120)])
