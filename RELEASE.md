@@ -2,6 +2,18 @@
 
 Splicarr is available as source under [GNU GPL v3](LICENSE). Use this checklist before distributing a container image or submitting the project to Unraid Community Applications.
 
+## Publish order
+
+Each step depends on the one before it.
+
+1. Merge the template and the [publish workflow](.github/workflows/publish.yml) to `main`. Unraid and the store read the template and icon from that branch.
+2. Finish [Before the first image](#before-the-first-image) and the web server review under [Candidate verification](#candidate-verification).
+3. Push the first version tag, for example `git tag v0.1.0 && git push origin v0.1.0`. The workflow tests the image, pushes `0.1.0` and `beta`, and creates a prerelease with the list of Debian source packages.
+4. Run `docker logout ghcr.io && docker pull --platform linux/amd64 ghcr.io/luizfmdr/splicarr:beta`. If the pull is denied, change the package visibility to public on GitHub.
+5. Install from the template on Unraid with new state and staging directories and a free port. Complete the installation test under [Unraid Community Applications](#unraid-community-applications).
+6. Sign in at [New submission](https://ca.unraid.net/submit/new), add the repository URL, and run **Validate** and **Scan**. Fix the findings, then submit for moderation.
+7. After approval, replace the "no published container image" paragraph in the README with the store name and the image tag.
+
 ## Before the first image
 
 - [ ] Recheck name conflicts and relevant trademarks before release.
@@ -22,6 +34,6 @@ Splicarr is available as source under [GNU GPL v3](LICENSE). Use this checklist 
 Follow the [submission portal](https://ca.unraid.net/submit/help), [builder guide](https://ca.unraid.net/submit/help/builders), [Docker XML guide](https://ca.unraid.net/submit/help/repository-xml), [profile requirements](https://ca.unraid.net/submit/help/repository-info-xml) and [field reference](https://ca.unraid.net/submit/help/xml-field-reference). Recheck them at release.
 
 - [ ] Ensure the repository is public and active with an OSI-approved root license, a nonempty profile in `ca_profile.xml`, the original icon and one Docker template in `templates/splicarr.xml`. Verify the image path, branch, icon, raw template, project and support URLs anonymously. Confirm the chosen category and beta label.
-- [ ] Install the template on a disposable Unraid test machine. The draft uses bridge networking and UID:GID 99:100. Set reachable app URLs, pre-create the key and job directories, select downloads and staging, and align permissions. Test missing settings, dry run, live opt-in, update, restart, review and uninstall. Verify the port mapping, authenticated setup and settings persistence without privileged access. Check CLI operation with the web port disabled.
+- [ ] Install the template on a disposable Unraid test machine. The draft uses bridge networking and UID:GID 99:100. Set the web password, select downloads and staging, and connect the apps in the web interface. Unraid creates missing directories as 99:100. Test missing settings, dry run, live opt-in, update, restart, review and uninstall. Verify the port mapping, authenticated setup and settings persistence without privileged access. Check CLI operation with the web port disabled.
 - [ ] With authorization for catalog work, use [New submission](https://ca.unraid.net/submit/new). Run **Validate** then **Scan** after each meaningful XML change. Resolve findings, review the generated listing and obtain final approval before submitting for moderation. Local XML checks cannot certify portal acceptance.
 - [ ] Maintain support, document updates, test new Unraid releases, label experimental builds and notify moderators if maintenance ends. See [Unraid's maintenance guidance](https://docs.unraid.net/unraid-os/manual/applications/).

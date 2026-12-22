@@ -1,0 +1,48 @@
+name: Publish Splicarr
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  packages: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IMAGE: ghcr.io/luizfmdr/splicarr
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build and test the image
+        run: >
+          sh test-container.sh
+          --label "org.opencontainers.image.revision=$GITHUB_SHA"
+          --label "org.opencontainers.image.version=${GITHUB_REF_NAME#v}"
+      - name: List the Debian source packages in the image
+        run: >
+          docker run --rm --entrypoint dpkg-query splicarr:local
+          -W -f '${source:Package}=${source:Version}\n' | sort -u > debian-sources.txt
+      - name: Push the tested image
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in "${GITHUB_REF_NAME#v}" beta; do
+            docker tag splicarr:local "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done
+      - name: Create the release
+        run: |
+          gh release create "$GITHUB_REF_NAME" debian-sources.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --generate-notes \
+            --notes "Image: \`$IMAGE:${GITHUB_REF_NAME#v}\` for Linux amd64.
+
+          The image contains Debian packages under their own licenses. \`debian-sources.txt\` lists the exact source packages. Get them from https://snapshot.debian.org/. The source of LAPSE 2.6.0 is at https://github.com/Schwponaco-org/lapse/tree/v2.6.0."
