@@ -152,12 +152,13 @@ def copy_title(playlist, output, heartbeat):
                         write = images.extend
                 write(data[at : at + SECTOR])
             # Film discs can state a unit up to a fifth too short, because they ignore repeated
-            # fields. The last picture shows the real end. If it has no time, ask the index.
+            # fields. The last picture shows the real end, but not every picture has a time.
+            # Take the end in the index if it is later by no more than such a unit can lack.
             stated = offset + unit[1]
             end = max(stated, latest + FRAME)
-            missing = opening + cell.ticks * 2 - end
-            if latest + 2 * FRAME < stated and missing > FRAME:
-                end += min(missing, (unit[1] - unit[0]) // 4)
+            listed = opening + cell.ticks * 2
+            if end + FRAME // 2 < listed <= stated + (unit[1] - unit[0]) // 4 + FRAME:
+                end = listed
     return [begin, *marks[1:], end], subtitles
 
 

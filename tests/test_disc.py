@@ -231,6 +231,10 @@ class DvdTests(unittest.TestCase):
         for command, jumps in (
             ("2007000000000002", True),
             ("7107000200010002", True),
+            ("2001000000000006", True),
+            ("3006000101c00000", True),
+            ("2001000000000005", False),
+            ("2005000000000001", False),
             ("20a5000100030002", False),
             ("51000000c0000000", False),
             ("00b1000100030003", False),
@@ -244,6 +248,12 @@ class DvdTests(unittest.TestCase):
                     disc.movie(self.dvd, 100)
             else:
                 self.assertEqual(disc.movie(self.dvd, 100), self.dvd / "title-01")
+
+        jump, go_to_3, maybe_3 = 0x2005000000000002, 0x0001000000000003, 0x00A1000100030003
+        self.assertTrue(disc.skips_ahead([go_to_3, 0x7100000000010000, jump]))
+        self.assertFalse(disc.skips_ahead([go_to_3, jump, 0]))
+        self.assertFalse(disc.skips_ahead([maybe_3, jump, 0]))
+        self.assertFalse(disc.skips_ahead([0, 0x0001000000000001]))
 
     def test_pause_or_command_after_the_last_scene(self):
         make_dvd(self.dvd, [(0, 3000), (1, 3000)])
@@ -293,7 +303,7 @@ class DvdTests(unittest.TestCase):
 
         (self.dvd / "VTS_01_2.VOB").unlink()
         vob.write_bytes(data)
-        self.patch(vob.name, 4 * 2048 + 0x14, b"\x10")
+        self.patch(vob.name, 4 * 2048 + 0x14, b"\x90")
         with self.assertRaisesRegex(disc.Review, "encrypted"):
             disc.check_source(title)
 
@@ -362,7 +372,9 @@ def make_dvd(folder, *titles, ntsc=False):
         for kind, size in parts:
             vob[place : place + 6] = b"\0\0\1" + bytes([kind]) + size.to_bytes(2, "big")
             place += 6 + size
-        if sector % 3 != 1:
+        if sector % 3 == 1:
+            vob[at + 0x14] = 0x80
+        else:
             put(vob, at + 0x2D, sector, 4)
     (folder / "VTS_01_1.VOB").write_bytes(vob)
 

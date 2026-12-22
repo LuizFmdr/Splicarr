@@ -130,6 +130,31 @@ class Title(NamedTuple):
     cells: list
 
 
+def skips_ahead(commands):
+    """Tell if the commands before a title always jump past its first scene.
+
+    Many titles jump on a condition, such as a chapter chosen in a menu. That is no reason
+    to hold them.
+    """
+    line = 0
+    while line < len(commands):
+        command = commands[line]
+        kind, compares = command >> 61, command >> 52 & 7
+        action, target = command >> 48 & 15, command & 0x3FF
+        line += 1
+        if kind == 0 and action:
+            # Go to a later line, unless that depends on something.
+            if compares or action != 1 or target <= line:
+                return False
+            line = target - 1
+        elif kind <= 3 and action and not compares:
+            # Links to the top of the cell or program, or to chapter, program or cell 1.
+            stays = target & 31 in (0, 1, 5) if action == 1 else action in (5, 6, 7) and target == 1
+            if command >> 60 == 3 or not stays:
+                return True
+    return False
+
+
 def read_title(playlist):
     """Read a DVD title. Reject one whose cells do not simply play in order."""
     index = read_ifo(playlist.parent / "VIDEO_TS.IFO")
@@ -147,15 +172,11 @@ def read_title(playlist):
     chain += ifo(chain + 8 * chains.pop() + 4, 4)
     require(ifo(chain + 0xA2, 1) == 0, "shuffled title")
     commands = chain + ifo(chain + 0xE4)
-    for i in range(ifo(commands) if commands > chain else 0):
-        command = ifo(commands + 8 + 8 * i, 8)
-        # Many titles jump on a condition, such as a chapter chosen in a menu. Without a
-        # condition, playing always skips something.
-        kind, compares, action = command >> 61, command >> 52 & 7, command >> 48 & 15
-        if kind == 0 and action:
-            break
-        jumps = kind <= 3 and not compares and action > 1
-        require(not jumps, "title that starts with a jump")
+    count = ifo(commands) if commands > chain else 0
+    require(
+        not skips_ahead([ifo(commands + 8 + 8 * i, 8) for i in range(count)]),
+        "title that starts with a jump",
+    )
     programs = chain + ifo(chain + 0xE6) - 1
     starts = {ifo(programs + program, 1) for _, program in chapters}
     count = ifo(chain + 3, 1)
@@ -428,16 +449,20 @@ def packets(data, at):
     """
     end = at + SECTOR
     require(data[at : at + 4] == b"\0\0\1\xba", "damaged DVD")
+    # Besides sound and pictures, a sector can only hold padding.
+    others = (0xBB, 0xBF) if is_navigation(data, at) else (0xBE,)
     at += 14
     while at + 6 <= end:
         kind, size = data[at + 3], int.from_bytes(data[at + 4 : at + 6], "big")
         require(data[at : at + 3] == b"\0\0\1", "damaged DVD")
         if kind == 0xBD or 0xC0 <= kind <= 0xEF:
-            require(3 < size <= end - at - 6, "damaged DVD")
+            require(3 < size <= end - at - 6 and data[at + 6] >> 6 == 2, "damaged DVD")
             require(not data[at + 6] & 0x30, "encrypted DVD")
             times = {0: 0, 2: 5, 3: 10}.get(data[at + 7] >> 6, size)
             require(times <= data[at + 8] < size - 3, "damaged DVD")
             yield kind, at
+        else:
+            require(kind in others, "damaged DVD")
         at += 6 + size
     require(at == end, "damaged DVD")
 

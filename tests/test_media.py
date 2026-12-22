@@ -381,18 +381,24 @@ class MediaTests(unittest.TestCase):
 
     @needs_dvd_tools
     def test_real_dvd_of_short_recordings(self):
-        for name, seconds in (("short", 0.48), ("long", 64)):
-            command = "ffmpeg -v error -f lavfi -i testsrc2=size=720x480:rate=30000/1001"
-            command += f" -f lavfi -i sine -t {seconds} -target ntsc-dvd -b:v 3000k -ac 2"
-            tool(command, self.root / f"{name}.mpg")
-        vobs = [f'<vob file="{self.root}/{name}.mpg"/>' for name in ["short"] * 8 + ["long"]]
-        source = self.author("NTSC", "".join(vobs))
-        understate(self.root / "VIDEO_TS" / "VTS_01_1.VOB")
-        _, info, _ = media.inspect(source, Mock())
-        media.convert(source, self.out, info, Mock())
-        steps = [b - a for a, b in itertools.pairwise(self.picture_times())]
-        self.assertGreater(min(steps), 0.032)
-        self.assertLess(max(steps), 0.035)
+        # At the low rate most pictures carry no time, often including the last one.
+        for seconds, rate in ((0.48, 3000), (0.6, 300)):
+            with self.subTest(rate=rate):
+                for name, length in (("short", seconds), ("long", 64)):
+                    command = "ffmpeg -y -v error -f lavfi -i testsrc2=size=720x480:rate=30000/1001"
+                    command += f" -f lavfi -i sine -t {length} -target ntsc-dvd -b:v {rate}k"
+                    tool(command + " -minrate 0 -ac 2", self.root / f"{name}.mpg")
+                names = ["short"] * 8 + ["long"]
+                vobs = "".join(f'<vob file="{self.root}/{name}.mpg"/>' for name in names)
+                shutil.rmtree(self.root / "VIDEO_TS", ignore_errors=True)
+                source = self.author("NTSC", vobs)
+                understate(self.root / "VIDEO_TS" / "VTS_01_1.VOB")
+                _, info, _ = media.inspect(source, Mock())
+                self.out.unlink(missing_ok=True)
+                media.convert(source, self.out, info, Mock())
+                steps = [b - a for a, b in itertools.pairwise(self.picture_times())]
+                self.assertGreater(min(steps), 0.03)
+                self.assertLess(max(steps), 0.055)
 
     def test_dvd_scenes_without_a_chapter_mark(self):
         dvd = self.root / "VIDEO_TS"
@@ -415,22 +421,31 @@ class MediaTests(unittest.TestCase):
         media.copy_title(dvd / "title-01", self.root / "copy.vob", Mock())
         self.assertEqual((self.root / "copy.vob").read_bytes(), data[2048:4096])
 
-    def test_short_units_without_picture_times_end_where_the_index_says(self):
-        dvd = self.root / "VIDEO_TS"
-        make_dvd(dvd, [(0, 1), (1, 1)])
-        data = bytearray((dvd / "VTS_01_1.VOB").read_bytes())
-        for sector, unit in ((0, (0, 36000)), (2, (45000, 81000)), (3, (0, 45000))):
-            struct.pack_into(">II", data, sector * 2048 + 0x39, *unit)
-        (dvd / "VTS_01_1.VOB").write_bytes(data)
-        marks, _ = media.copy_title(dvd / "title-01", self.root / "copy.vob", Mock())
-        self.assertEqual(marks[1] - marks[0], 90000)
+    def test_end_of_a_recording_with_short_units(self):
+        # The last unit runs from 45000 and claims to end at 81000.
+        for seconds, picture, end in ((1, None, 90000), (3000, None, 81000), (3000, 87000, 90003)):
+            with self.subTest(seconds=seconds, picture=picture):
+                dvd = self.root / f"{seconds}-{picture}" / "VIDEO_TS"
+                make_dvd(dvd, [(0, seconds), (1, seconds)])
+                data = bytearray((dvd / "VTS_01_1.VOB").read_bytes())
+                for sector, unit in ((0, (0, 36000)), (2, (45000, 81000)), (3, (0, 45000))):
+                    struct.pack_into(">II", data, sector * 2048 + 0x39, *unit)
+                if picture:
+                    data[2048 + 0x15 : 2048 + 0x17] = b"\x80\5"
+                    media.shift_time(data, 2048 + 0x17, picture)
+                (dvd / "VTS_01_1.VOB").write_bytes(data)
+                marks, _ = media.copy_title(dvd / "title-01", dvd.parent / "copy.vob", Mock())
+                self.assertEqual(marks[1] - marks[0], end)
 
     def test_every_dvd_sector_is_checked(self):
         for position, value, reason in (
-            (0x14, b"\x10", "encrypted"),
+            (0x14, b"\x90", "encrypted"),
             (0, bytes(4), "damaged"),
             (0x0E, bytes(4), "damaged"),
+            (0x11, b"\xbc", "damaged"),
+            (0x11, b"\xbf", "damaged"),
             (0x12, b"\1\0", "damaged"),
+            (0x14, b"\0", "damaged"),
             (0x12, (2028 - 5).to_bytes(2, "big"), "damaged"),
             (0x15, b"\x80", "damaged"),
         ):
