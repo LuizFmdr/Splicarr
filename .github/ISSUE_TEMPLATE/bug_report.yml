@@ -1,0 +1,83 @@
+name: Bug report
+description: Something failed, or Splicarr picked the wrong playlist or subtitle.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue will be public. Remove API keys, passwords, server addresses, private paths and download identifiers.
+        For a security problem, send a [private report](https://github.com/LuizFmdr/Splicarr/security/advisories/new) instead.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Matching a disc to a movie or episodes
+        - Remux or checks on the MKV
+        - Import into Sonarr or Radarr
+        - Subtitle check
+        - Web interface
+        - Installation, Docker or Unraid
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Say what you expected instead. Copy the reason that Review or History shows.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Splicarr version
+      description: The image tag, or the output of `git rev-parse --short HEAD` if you built it yourself.
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options:
+        - Dry run
+        - Live
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Setup
+      description: The host system, how you run the container, and the versions of Sonarr, Radarr or Bazarr if they are involved.
+      placeholder: Unraid 7.4 with the template from this repository, Radarr 5.x
+    validations:
+      required: true
+  - type: textarea
+    id: disc
+    attributes:
+      label: Disc layout
+      description: For a wrong match, list the playlists with their lengths and say which one is right. Do not attach files from the disc.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The redacted output of `docker logs --tail 50 splicarr` and `docker exec splicarr python3 -m splicarr review`.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: I removed keys, passwords, addresses, private paths and download identifiers.
+          required: true
+        - label: I searched the existing issues.
+          required: true
