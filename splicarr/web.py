@@ -1,6 +1,5 @@
 """Optional single-admin interface for trusted networks."""
 
-import base64
 import hmac
 import json
 import os
@@ -12,6 +11,7 @@ import time
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs
 
 from .arr import Arr, disc_guess
 from .config import APPS, options, read_preferences, settings
@@ -33,6 +33,9 @@ FILES = {
     "/app.js": ("app.js", "text/javascript"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),
 }
+PUBLIC = {"/app.css", "/icon.svg"}
+COOKIE = "splicarr_session"
+SESSION_SECONDS = 30 * 86400
 
 
 def shown(item):
@@ -411,12 +414,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reply(self, status, data, kind="application/json"):
+    def reply(self, status, data, kind="application/json", headers=()):
         if kind == "application/json":
             data = json.dumps(data).encode()
         self.send_response(status)
-        if status == 401:
-            self.send_header("WWW-Authenticate", 'Basic realm="Splicarr"')
+        for header in headers:
+            self.send_header(*header)
         self.send_header("Content-Type", kind + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
@@ -428,15 +431,68 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def session(self):
+        for part in self.headers.get("Cookie", "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == COOKIE:
+                return value
+        return ""
+
     def authorized(self):
-        supplied = self.headers.get("Authorization", "").encode("latin1")
-        if hmac.compare_digest(supplied, self.server.authorization):
+        if self.server.sessions.valid(self.session()):
             return True
-        self.reply(401, {"error": "Sign in required"})
+        if self.path.startswith("/api/"):
+            self.reply(401, {"error": "Sign in required"})
+        else:
+            self.redirect("/login")
         return False
 
+    def redirect(self, location, cookie=None):
+        headers = [("Location", location)]
+        if cookie:
+            headers.append(("Set-Cookie", cookie))
+        self.reply(303, b"", "text/plain", headers)
+
+    def login_page(self, failed):
+        page = (STATIC / "login.html").read_text()
+        if failed:
+            page = page.replace(
+                "<!-- error -->",
+                '<p class="error" role="alert">Incorrect username or password</p>',
+            )
+        self.reply(200, page.encode(), "text/html")
+
+    def login(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 4096:
+                raise ValueError
+            form = parse_qs(self.rfile.read(length).decode(), max_num_fields=4)
+        except (ValueError, UnicodeDecodeError):
+            return self.reply(400, {})
+        username = form.get("username", [""])[0].encode()
+        password = form.get("password", [""])[0].encode()
+        # Compare both fields so a wrong username takes as long as a wrong password.
+        good = hmac.compare_digest(username, b"admin") & hmac.compare_digest(
+            password, self.server.password
+        )
+        if not good:
+            time.sleep(1)
+            return self.redirect("/login?failed")
+        token = self.server.sessions.open()
+        cookie = f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict"
+        if form.get("remember"):
+            cookie += f"; Max-Age={SESSION_SECONDS}"
+        self.redirect("/", cookie)
+
     def do_GET(self):
-        if not self.authorized():
+        path, _, query = self.path.partition("?")
+        if path == "/login":
+            return self.login_page(query == "failed")
+        if path == "/logout":
+            self.server.sessions.close(self.session())
+            return self.redirect("/login", f"{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+        if self.path not in PUBLIC and not self.authorized():
             return
         if self.path in FILES:
             name, kind = FILES[self.path]
@@ -450,6 +506,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404, {})
 
     def do_POST(self):
+        if self.path == "/login":
+            return self.login()
         if not self.authorized():
             return
         if self.path not in ("/api/settings", "/api/test", "/api/jobs"):
@@ -477,11 +535,37 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, result)
 
 
+class Sessions:
+    """Signed-in browsers, keyed by random token, kept in memory."""
+
+    # shortcut: sessions live in memory, so a restart signs everyone out; persist them if that annoys.
+    def __init__(self):
+        self.expiry = {}
+        self.lock = threading.Lock()
+
+    def open(self):
+        token = secrets.token_urlsafe(32)
+        with self.lock:
+            now = time.time()
+            self.expiry = {t: e for t, e in self.expiry.items() if e > now}
+            self.expiry[token] = now + SESSION_SECONDS
+        return token
+
+    def valid(self, token):
+        with self.lock:
+            return self.expiry.get(token, 0) > time.time()
+
+    def close(self, token):
+        with self.lock:
+            self.expiry.pop(token, None)
+
+
 class Server(ThreadingHTTPServer):
     def __init__(self, address, password, wake, errors):
         if len(password) < 12 or not password.isascii() or not password.isprintable():
             raise ValueError("Web password must be at least 12 printable ASCII characters")
-        self.authorization = b"Basic " + base64.b64encode(("admin:" + password).encode())
+        self.password = password.encode()
+        self.sessions = Sessions()
         self.wake = wake
         self.errors = errors
         self.mutex = threading.Lock()

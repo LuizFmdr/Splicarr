@@ -87,6 +87,10 @@ async function api(path, body) {
         }
       : {},
   );
+  if (res.status === 401) {
+    location.href = "/login";
+    throw Error("Sign in required");
+  }
   const result = await res.json();
   if (!res.ok) throw Error(result.error || "Request failed");
   return result;
