@@ -248,7 +248,7 @@ class MediaTests(unittest.TestCase):
         script.write_text(
             f'<dvdauthor dest="{self.root}"><vmgm/><titleset><titles>'
             '<video format="ntsc" aspect="4:3"/><audio lang="en"/><audio lang="fr"/>'
-            f'<audio lang="ja"/><subpicture lang="pt"/><subpicture lang="es"/>{titles}</titles>'
+            f'<audio lang="zh"/><subpicture lang="pt"/><subpicture lang="iw"/>{titles}</titles>'
             "</titleset></dvdauthor>"
         )
         tool("dvdauthor -x", script, env={"VIDEO_FORMAT": "NTSC"})
@@ -281,9 +281,10 @@ class MediaTests(unittest.TestCase):
                 ("V_MPEG2", "und"),
                 ("A_AC3", "eng"),
                 ("A_MPEG/L2", "fre"),
-                ("A_FLAC", "jpn"),
+                # FFmpeg names neither of these languages.
+                ("A_FLAC", "chi"),
                 ("S_VOBSUB", "por"),
-                ("S_VOBSUB", "spa"),
+                ("S_VOBSUB", "heb"),
             ],
         )
         private = bytes.fromhex(result[4]["properties"]["codec_private_data"])

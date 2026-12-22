@@ -28,6 +28,8 @@ from .disc import (
 IN_LINE = "if(lte(abs(TS-PREV_OUTPTS-DURATION),1.5*DURATION),PREV_OUTPTS+DURATION,TS)"
 SECOND = 90000  # DVD clock ticks. The copied video starts at one second, not at zero.
 FRAME = 3003
+# FFmpeg does not find these codes: the end of its table is cut off, and it lacks the old ones.
+UNNAMED = {"iw": "heb", "in": "ind", "ji": "yid", "yo": "yor", "zh": "chi", "zu": "zul"}
 
 
 def run(args, heartbeat, timeout=7200):
@@ -68,6 +70,12 @@ def identify_dvd(playlist, heartbeat):
     command += ["-count_packets", "-f", "dvdvideo", "-trim", "0"]
     command += ["-title", str(title_number(playlist)), "-i", str(playlist.parent)]
     streams = json.loads(run(command, heartbeat))["streams"]
+    title = read_title(playlist)
+
+    def language(s):
+        code = title.languages.get(int(s["id"], 16))
+        return s.get("tags", {}).get("language") or UNNAMED.get(code, "und")
+
     return {
         "tracks": [
             {
@@ -75,7 +83,7 @@ def identify_dvd(playlist, heartbeat):
                 "type": "subtitles" if s["codec_type"] == "subtitle" else s["codec_type"],
                 "codec": s["codec_name"],
                 "properties": {
-                    "language": s.get("tags", {}).get("language", "und"),
+                    "language": language(s),
                     "audio_channels": s.get("channels"),
                     "pixel_dimensions": f"{s.get('width')}x{s.get('height')}",
                     "stream_id": int(s["id"], 16),
@@ -88,7 +96,7 @@ def identify_dvd(playlist, heartbeat):
             for s in streams
             if int(s.get("nb_read_packets", 0))
         ],
-        "chapters": [{"num_entries": sum(c.chapter for c in read_title(playlist).cells)}],
+        "chapters": [{"num_entries": sum(c.chapter for c in title.cells)}],
     }
 
 

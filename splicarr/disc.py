@@ -127,6 +127,7 @@ class Cell(NamedTuple):
 class Title(NamedTuple):
     title_set: int
     tracks: str  # Titles can share their scenes and differ only in audio and subtitles.
+    languages: dict  # Two-letter codes by stream ID.
     cells: list
 
 
@@ -153,6 +154,24 @@ def skips_ahead(commands):
             if command >> 60 == 3 or not stays:
                 return True
     return False
+
+
+def stream_languages(ifo, chain):
+    """Read the language of each audio and subtitle stream that a title switches on."""
+    found = {}
+    # Each format counts its streams from its own ID: AC-3, MPEG, LPCM and DTS.
+    formats = {0: 0x80, 2: 0x1C0, 3: 0x1C0, 4: 0xA0, 6: 0x88}
+    for n in range(min(ifo(0x202), 8)):
+        control, first = ifo(chain + 0x0C + 2 * n), formats.get(ifo(0x204 + 8 * n, 1) >> 5)
+        if control >> 15 and first:
+            found.setdefault(first + (control >> 8 & 7), ifo(0x206 + 8 * n))
+    # Widescreen titles can have separate subtitles for wide, letterboxed and cropped pictures.
+    shifts = (16, 8, 0) if ifo(0x200) >> 10 & 3 else (24,)
+    for n in range(min(ifo(0x254), 32)):
+        control = ifo(chain + 0x1C + 4 * n, 4)
+        for shift in shifts if control >> 31 else ():
+            found.setdefault(0x20 + (control >> shift & 31), ifo(0x258 + 6 * n))
+    return {stream: code.to_bytes(2, "big").decode("latin-1") for stream, code in found.items()}
 
 
 def read_title(playlist):
@@ -198,7 +217,8 @@ def read_title(playlist):
                 chapter=n in starts,
             )
         )
-    return Title(title_set, cut_id(ifo(chain + 0x0C, 144))[:8], cells)
+    tracks = cut_id(ifo(chain + 0x0C, 144))[:8]
+    return Title(title_set, tracks, stream_languages(ifo, chain), cells)
 
 
 def parse(path):
@@ -469,7 +489,8 @@ def packets(data, at):
 
 def check_title(playlist):
     """Verify that a DVD title is in place and looks readable. The copy checks every sector."""
-    title_set, _, cells = read_title(playlist)
+    title = read_title(playlist)
+    title_set, cells = title.title_set, title.cells
     read, available = title_reader(playlist, title_set)
     for cell in cells:
         require(
