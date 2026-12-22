@@ -13,7 +13,9 @@ from splicarr.config import settings
 from tests.test_disc import make_clip, make_dvd, make_pl
 
 
-class WorkerTests(unittest.TestCase):
+class WorkerCase(unittest.TestCase):
+    """One movie disc, a Radarr that knows the movie, and media tools that always succeed."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -54,6 +56,7 @@ class WorkerTests(unittest.TestCase):
         # The app always lists something here. An empty queue means it is still starting.
         self.other = {"status": "downloading", "sizeleft": 1, "downloadId": "other"}
         self.rows = [self.other]
+        self.history = []
         self.posts = []
         self.commands = []
         self.app.api = Mock(side_effect=self.api)
@@ -76,6 +79,8 @@ class WorkerTests(unittest.TestCase):
     def api(self, endpoint, body=None, **params):
         if endpoint == "queue":
             return {"records": self.rows, "pageSize": 500, "totalRecords": len(self.rows)}
+        if endpoint == "history/since":
+            return self.history
         if endpoint == "movie/1":
             return self.film
         if endpoint == "language":
@@ -107,6 +112,8 @@ class WorkerTests(unittest.TestCase):
         self.rows.append(self.row)
         self.poll()
 
+
+class WorkerTests(WorkerCase):
     def test_default_preview_includes_existing_queue_without_consuming_it(self):
         self.rows.append(self.row)
         cfg = settings()

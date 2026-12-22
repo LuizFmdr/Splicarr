@@ -9,7 +9,7 @@ import time
 from functools import partial
 from pathlib import Path
 
-from . import media
+from . import media, sidecars
 from .disc import (
     Later,
     Review,
@@ -82,14 +82,14 @@ def locate(rows, remote, local):
     return mapped
 
 
-def plan(app, rows, cfg, picks=None):
+def plan(app, rows, cfg, picks=None, raw=None):
     root = locate(rows, app.endpoint.downloads, cfg.downloads)
     require(root.suffix.lower() != ".iso", "ISO requires review")
     discs = discover(root) if root.is_dir() else []
     require(discs or not picks, "disc left the download")
     if not discs:
         return []
-    items = app.plan(rows, discs, root, picks)
+    items = app.plan(rows, discs, root, picks, raw)
     offered = {path for disc in discs for path in playlists(disc)}
     for item in items:
         path = Path(item["playlist"])
@@ -120,8 +120,17 @@ def discard(item, folder):
     output.unlink(missing_ok=True)
 
 
-def reconcile(app, item, folder, persist, heartbeat):
-    if "command" in item:
+def imported(record, item):
+    """Whether a library file is the MKV this item staged."""
+    return (
+        record
+        and record.get("size") == item.get("size")
+        and record.get("path", "").lower().endswith(".mkv")
+    )
+
+
+def reconcile(app, job, item, cfg, persist, heartbeat):
+    if "command" in item and "fileId" not in item:
         for _ in range(180):
             heartbeat()
             status = app.api(f"command/{item['command']}")["status"]
@@ -132,23 +141,38 @@ def reconcile(app, item, folder, persist, heartbeat):
             raise Later("import still running in the app")
         require(status == "completed", f"import command {status}, inspect staging")
     record = app.existing(item)
-    require(
-        record
-        and record.get("size") == item["size"]
-        and record.get("path", "").lower().endswith(".mkv"),
-        "import unconfirmed, inspect library and staging",
-    )
-    require("command" in item, "unknown command, verify import manually")
-    item.update(done="imported", fileId=record["id"])
+    if "fileId" not in item:
+        require(
+            record or not job.get("sent"),
+            "Radarr removed the raw file but did not import the MKV, Retry sends it again",
+        )
+        require(imported(record, item), "import unconfirmed, inspect library and staging")
+        # A raw import that turned into exactly this MKV leaves no doubt about who sent it.
+        require("command" in item or "replaces" in item, "unknown command, verify import manually")
+        item["fileId"] = record["id"]
+        persist()
+    if job.get("subtitles"):
+        folder = cfg.state / "kept" / job["id"]
+        if record and record["id"] == item["fileId"]:
+            aside = sidecars.restore(app, item["target"], record, job["subtitles"], folder)
+            notes = [f"Another file was already there. The old one is in {c}" for c in aside]
+        else:
+            notes = [f"The library file changed again. Its old subtitles are kept in {folder}"]
+        item.setdefault("warnings", []).extend(notes)
+    item["done"] = "imported"
     persist()
-    discard(item, folder)
+    discard(item, cfg.stage / job["id"])
 
 
 def publish(app, job, item, cfg, persist, heartbeat):
     folder = cfg.stage / job["id"]
     require(folder.resolve() == folder, "invalid staging directory")
-    if not item.get("submitting"):
-        if app.existing(item):
+    if not item.get("submitting") and "fileId" not in item:
+        found = blocker(app, job, item)
+        if found and "replaces" in item:
+            item["fileId"] = found["id"]  # An earlier attempt got through after all.
+            return reconcile(app, job, item, cfg, persist, heartbeat)
+        if found:
             item["done"] = "already present"
             persist()
             discard(item, folder)
@@ -186,8 +210,17 @@ def publish(app, job, item, cfg, persist, heartbeat):
         ]
         remote = app.endpoint.stage / output.relative_to(cfg.stage)
         body = app.payload(item, job["token"], remote, height, app.languages(tags))
-        check_queue(app, job, app.queue().get(job["token"], []))
-        require(not app.existing(item), "library file appeared during remux")
+        subtitles = check_release(app, job, cfg)
+        if "raw" in job:
+            aside = cfg.state / "kept" / job["id"]
+            kept = sidecars.keep(subtitles, item["replaces"], aside)
+            # The remux and the copies took a while. Everything the approval covers has to hold.
+            plan(app, [job["raw"]["row"]], cfg, job["picks"], job["raw"])
+            if sidecars.keep(check_release(app, job, cfg), item["replaces"], aside) != kept:
+                raise Later("the external subtitles are changing")
+            # A second attempt may still owe the subtitles that went with the first.
+            owed = [entry for entry in job.get("subtitles", []) if entry not in kept]
+            job["subtitles"] = kept + owed
         if cut_id(parse(source)) != item["cut"]:
             raise StaleSelection("playlist changed during remux")
         current = output.lstat()
@@ -198,11 +231,15 @@ def publish(app, job, item, cfg, persist, heartbeat):
             and current.st_mtime_ns == staged.st_mtime_ns,
             "staged file changed before import",
         )
+        # Radarr replaces whatever is there, so nothing slow may come after this check.
+        require(not blocker(app, job, item), "library file appeared during remux")
+        if "raw" in job:
+            job["sent"] = True
         item.update(submitting=True, size=staged.st_size)
         persist()
         item["command"] = app.api("command", body)["id"]
         persist()
-    reconcile(app, item, folder, persist, heartbeat)
+    reconcile(app, job, item, cfg, persist, heartbeat)
 
 
 def identity(rows, app):
@@ -219,12 +256,73 @@ def check_queue(app, job, rows):
         raise StaleSelection("queue changed")
 
 
+def blocker(app, job, item):
+    """The library file that rules out an import. A raw import may go once that is approved."""
+    found = app.existing(item)
+    raw = item.get("replaces")
+    if not raw:
+        return found
+    # Radarr deletes the old file before it copies. After a failed import there may be none.
+    if job.get("sent") and (not found or imported(found, item)):
+        return found
+    if not found or {key: found.get(key) for key in raw} != raw:
+        raise StaleSelection("library file changed since the raw import")
+    return None
+
+
+def check_raw(app, job, cfg, rows):
+    """Recheck the download, the stream Radarr took from it and the library file.
+
+    Returns the external subtitles that Radarr would delete or orphan with that file.
+    """
+    raw = job["raw"]
+    folder = Path(raw["row"]["outputPath"])
+    clients = app.endpoint.clients
+    require(
+        not clients or raw["row"]["downloadClient"] in clients,
+        "this download client is not enabled in Splicarr",
+    )
+    # The queue usually forgets an imported download. If not, it must still tell the same story.
+    require(
+        not rows
+        or completed(rows)
+        and all(
+            row.get("movieId") in (None, 0, raw["row"]["movieId"])
+            and folder.is_relative_to(row.get("outputPath") or "/")
+            for row in rows
+        ),
+        "the queue shows another state or movie for this download",
+    )
+    root = locate([raw["row"]], app.endpoint.downloads, cfg.downloads)
+    clip = root / "BDMV" / "STREAM" / (raw["clip"] + ".m2ts")
+    require(
+        clip.is_file() and clip.stat().st_size == raw["file"]["size"],
+        "the download no longer holds the stream Radarr imported",
+    )
+    require(
+        not Path(raw["file"]["path"]).is_relative_to(folder),
+        "the library file is part of the download",
+    )
+    item = {"target": raw["row"]["movieId"], "replaces": raw["file"]}
+    blocker(app, job, item)
+    if not app.existing(item):
+        return []
+    return sidecars.find(app, item["target"], raw["file"], cfg.library)
+
+
+def check_release(app, job, cfg, rows=None):
+    if rows is None:
+        rows = app.queue().get(job["token"], [])
+    return check_raw(app, job, cfg, rows) if "raw" in job else check_queue(app, job, rows)
+
+
 def pending(job):
     return [item for item in job.get("items", []) if not item.get("done")]
 
 
 def match(item):
-    return {k: item[k] for k in ("target", "episode", "playlist", "name", "cut") if k in item}
+    keys = ("target", "episode", "playlist", "name", "cut", "replaces")
+    return {k: item[k] for k in keys if k in item}
 
 
 def adopt(job, items, folder):
@@ -247,15 +345,33 @@ def adopt(job, items, folder):
 
 def process(app, job, rows, cfg, persist, heartbeat):
     folder = cfg.stage / job["id"]
+    raw = job.get("raw")
+    movie = raw and raw["row"]["movieId"]
+    if raw and "picks" not in job:
+        # A new plan covers the file as it is now, also with an MKV that is already staged.
+        raw["file"] = app.raw_file(movie, raw["file"]["id"]) or raw["file"]
+        for item in pending(job):
+            if item["target"] == movie:
+                item["replaces"] = raw["file"]
     for item in pending(job):
-        if item.get("submitting") or app.existing(item):
+        if item.get("submitting") or "fileId" in item or blocker(app, job, item):
             publish(app, job, item, cfg, persist, heartbeat)
-    if "items" not in job or pending(job):
-        check_queue(app, job, rows)
+    # The release can have been matched to another movie before Radarr imported it.
+    unplanned = raw and all(item["target"] != movie for item in job.get("items", []))
+    if "items" not in job or pending(job) or unplanned:
+        check_release(app, job, cfg, rows)
         if "picks" in job:
             # Older jobs may have saved remux or submission fields in the selection.
             job["picks"] = [match(i) for i in job["picks"]]
-        items = plan(app, rows, cfg, job.get("picks"))
+        items = plan(app, [raw["row"]] if raw else rows, cfg, job.get("picks"), raw)
+        if raw and "picks" not in job:
+            # Nothing gives up a library file until the user has approved this exact plan.
+            adopt(job, items, folder)
+            for key in ("reason", "since", "errors"):
+                job.pop(key, None)
+            job["status"] = "planned"
+            persist()
+            return
         if "items" not in job or job.get("replan"):
             # Until a review hold is durable, a restart must still see the original approval.
             if "approved" in job and job["approved"] != items:
@@ -311,10 +427,12 @@ def activate(app, job, rows, request):
         job["identity"] = request.get("identity")
         job.pop("picks", None)
         job.pop("choices", None)
-        if action == "approve":
-            job["approved"] = request["items"]
-        else:
+        if action == "choose":
             job.update(picks=request["items"], choices=request["choices"])
+        elif "raw" in job:
+            job["picks"] = request["items"]
+        else:
+            job["approved"] = request["items"]
     elif rows and not job.get("picks"):
         job["identity"] = identity(rows, app)
     job.update(status="active", replan=True, lastRequestId=request_id(request))
@@ -341,7 +459,7 @@ def apply_requests(app, jobs, groups, cfg):
         eligible = (
             not taken
             and job
-            and (job["status"] == "review" or decided and job["status"] == "waiting")
+            and (job["status"] == "review" or decided and job["status"] in ("waiting", "planned"))
         )
         # Keep the lock free during the potentially slow network call.
         if eligible and any(i.get("submitting") for i in pending(job)) and app.importing():
@@ -357,10 +475,46 @@ def apply_requests(app, jobs, groups, cfg):
             sync_directory(file.parent)
 
 
+def reopen(app, raw, old):
+    """Start a job over for a raw import, keeping only staged files and unsettled submissions."""
+    row = raw["row"]
+    job = {**record(app, row["downloadId"], [row]), "status": "active", "raw": raw}
+    job.update({key: old[key] for key in ("lastRequestId", "subtitles") if key in old})
+    if items := pending(old):
+        for item in items:
+            if item.pop("fileId", None):  # That import went through. This is about the next one.
+                item.pop("submitting", None)
+                item.pop("command", None)
+        job["items"] = items
+        job["sent"] = any(i.get("submitting") and i["target"] == row["movieId"] for i in items)
+    return job
+
+
+def find_raw_imports(app, cfg, file, excluded, jobs):
+    """Radarr can finish a download and import a bare stream from the disc between two polls."""
+    seen = json.loads(file.read_text())
+    events = app.api("history/since", date=seen[0])
+    events = [e for e in events if [e["date"], e["id"]] > seen]
+    for event in events:
+        raw = app.raw_import(event)
+        if not raw:
+            continue
+        key = ticket(app.app, event["downloadId"])
+        old = jobs.get(key)
+        if old is None and key in excluded or old and old.get("raw") == raw:
+            continue
+        jobs[key] = reopen(app, raw, old or {})
+        save(cfg.state / (key + ".json"), jobs[key])
+    if events:
+        save(file, max([e["date"], e["id"]] for e in events))
+
+
 def preview(app, groups, cfg):
     report = []
     for token, rows in groups.items():
-        if not ready(rows):
+        live = cfg.state / (ticket(app.app, token) + ".json")
+        # A raw import already has its own live entry in Review.
+        if not ready(rows) or live.exists() and "raw" in json.loads(live.read_text()):
             continue
         job = {
             "id": ticket(app.app, token),
@@ -386,18 +540,31 @@ def poll(app, cfg, heartbeat):
     if cfg.dry_run:
         return preview(app, {t: r for t, r in groups.items() if t not in outside}, cfg)
     baseline = cfg.state / (app.app + ".baseline.json")
-    if not baseline.exists():
-        require(not any(cfg.state.glob(app.app + "-*.json")), "missing baseline for existing jobs")
+    history = cfg.state / (app.app + ".history.json")
+    if not app.tv and not history.exists():
+        # Live mode starts now, or started when an older version wrote its baseline.
+        start = baseline.stat().st_mtime if baseline.exists() else time.time()
+        save(history, [time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(start)), 0])
+    jobs = {p.stem: json.loads(p.read_text()) for p in cfg.state.glob(app.app + "-*.json")}
+    base = {"url": app.url, "excluded": []}
+    if baseline.exists():
+        base = json.loads(baseline.read_text())
+    else:
+        # Raw imports are found without the queue.
+        require(all("raw" in j for j in jobs.values()), "missing baseline for existing jobs")
         # A restarted app reports an empty queue until it has asked its download clients.
-        if not groups:
-            return None
-        excluded = [ticket(app.app, t) for t, rows in groups.items() if completed(rows)]
-        save(baseline, {"url": app.url, "excluded": excluded})
-        print(app.app, "excluded", len(excluded), "existing completions")
-    base = json.loads(baseline.read_text())
+        if groups:
+            base["excluded"] = [ticket(app.app, t) for t, r in groups.items() if completed(r)]
+            save(baseline, base)
+            print(app.app, "excluded", len(base["excluded"]), "existing completions")
     require(base["url"] == app.url, "changed app URL, check state")
     excluded = set(base["excluded"])
-    jobs = {p.stem: json.loads(p.read_text()) for p in cfg.state.glob(app.app + "-*.json")}
+    failure = None
+    if not app.tv:
+        try:
+            find_raw_imports(app, cfg, history, excluded, jobs)
+        except Exception as error:  # noqa: BLE001 - report it once the queue has been handled
+            failure = error
     apply_requests(app, jobs, groups, cfg)
     for token, rows in groups.items():
         key = ticket(app.app, token)
@@ -441,4 +608,6 @@ def poll(app, cfg, heartbeat):
             print(key, "error", type(error).__name__)
             persist()
         print(key, job["status"])
+    if failure:
+        raise failure
     return None

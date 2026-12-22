@@ -1,20 +1,26 @@
 import json
 import os
+import shutil
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stdout
 from http.client import HTTPConnection
+from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlencode
 from unittest.mock import patch
 
+from splicarr import subtitles
 from splicarr.arr import Arr
 from splicarr.config import settings
+from splicarr.config import subtitles as subtitle_settings
 from splicarr.web import Server
 from splicarr.worker import ticket
 
 
-class InterfaceTests(unittest.TestCase):
+class WebTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -86,6 +92,8 @@ class InterfaceTests(unittest.TestCase):
         finally:
             client.close()
 
+
+class InterfaceTests(WebTests):
     def test_authentication_assets_and_request_guard(self):
         for path in ("/", "/app.js"):
             self.request(path, headers={}, expected=303)
@@ -454,3 +462,167 @@ class InterfaceTests(unittest.TestCase):
             state = self.request("/api/state")
         self.assertEqual([j["label"] for j in state["jobs"]], ["Held"])
         self.assertEqual(state["polls"]["sonarr"]["error"], "TimeoutError")
+
+
+class SubtitleTests(WebTests):
+    def setUp(self):
+        super().setUp()
+        self.library = self.state.parent / "library"
+        self.season = self.library / "Example Show/Season 01"
+        self.season.mkdir(parents=True)
+        self.enterContext(redirect_stdout(StringIO()))
+        self.mode("fix")
+        self.work = subtitles.Checker(self.state, fix=True)
+        self.addCleanup(self.work.db.close)
+
+    def mode(self, name):
+        os.environ.update(SUBTITLES=name, LIBRARY=str(self.library))
+
+    def add(self, episode, status, detail="", downloads=0, folder=None):
+        """A checked file. A repaired one holds "moved" and its original "first"."""
+        folder = folder or self.season
+        folder.mkdir(parents=True, exist_ok=True)
+        video, sub = folder / f"{episode}.mkv", folder / f"{episode}.en.srt"
+        video.touch()
+        sub.write_text("first")
+        if status == "fixed":
+            self.work.replace(sub, b"moved")
+        self.work.record(video, sub, status, detail, downloads)
+        return sub
+
+    def results(self):
+        return self.request("/api/state")["subtitles"]
+
+    def row(self, sub):
+        return next(f for f in self.results()["files"] if f["path"] == str(sub))
+
+    def undo(self, row, expected=200):
+        body = {"path": row["path"], "revision": row["revision"]}
+        return self.request("/api/subtitles", body, expected=expected)
+
+    def refused(self, row, sub, text):
+        self.assertIn(text, self.undo(row, expected=400)["error"])
+        if sub.exists():
+            self.assertEqual(sub.read_text(), "moved")
+        self.assertEqual(self.row(sub)["status"], "fixed")
+
+    def test_empty_states_differ(self):
+        self.assertEqual(self.results(), {"on": True, "ok": 0, "files": []})
+        (self.state / "subtitles.db").unlink()
+        self.assertEqual(self.results(), {"on": True, "ok": 0, "files": []})
+        self.mode("off")
+        self.assertEqual(self.results(), {"on": False, "ok": 0, "files": []})
+
+    def test_ok_files_are_counted_and_the_others_listed(self):
+        self.add("E1", "ok")
+        self.add("E2", "ok")
+        long = "right lines were in Example.srt, " + "x" * 500
+        held, fixed = self.add("E3", "held", long), self.add("E4", "fixed", "+0.90 s")
+        found = self.results()
+        self.assertEqual(found["ok"], 2)
+        rows = {f["path"]: f for f in found["files"]}
+        self.assertEqual(set(rows), {str(held), str(fixed)})
+        self.assertEqual((rows[str(held)]["status"], rows[str(held)]["detail"]), ("held", long))
+        self.assertFalse(rows[str(held)]["undo"])
+        self.assertTrue(rows[str(fixed)]["undo"])
+        self.assertGreater(rows[str(fixed)]["checked"], 0)
+
+    def test_unreadable_results_do_not_hide_the_rest(self):
+        shutil.rmtree(self.library)
+        self.assertEqual(self.results()["error"], "ValueError")
+        self.library.mkdir()
+        (self.state / "subtitles.db").write_text("not a database, only some text")
+        self.assertEqual(self.results()["error"], "DatabaseError")
+
+    def test_undo_puts_the_original_back_for_good(self):
+        sub, other = self.add("E1", "fixed"), self.add("E2", "fixed")
+        row = self.row(sub)
+        self.undo(row)
+        self.assertEqual((sub.read_text(), other.read_text()), ("first", "moved"))
+        self.assertEqual(self.row(sub)["status"], "restored")
+        self.assertFalse(self.row(sub)["undo"])
+        self.undo(row, expected=400)
+        with patch.object(subtitles, "measure", side_effect=AssertionError):
+            self.assertEqual(list(subtitles.scan(self.work, [self.season])), [True])
+            # A new video starts a new check, which still recognizes the original.
+            (self.season / "E1.mkv").write_text("new")
+            self.assertEqual(list(subtitles.scan(self.work, [self.season])), [True])
+        self.assertEqual((sub.read_text(), self.row(sub)["status"]), ("first", "restored"))
+
+    def test_request_is_guarded_and_never_names_a_file(self):
+        sub = self.add("E1", "fixed")
+        row = self.row(sub)
+        body = {"path": row["path"], "revision": row["revision"]}
+        self.request("/api/subtitles", body, headers={}, expected=401)
+        self.request("/api/subtitles", body, headers={"Cookie": self.cookie}, expected=403)
+        unknown = self.season / "E9.en.srt"
+        unknown.write_text("moved")
+        for bad in (
+            [],
+            {},
+            {**body, "path": str(unknown)},
+            {**body, "path": [row["path"]]},
+            {**body, "path": f"{self.season}/../Season 01/{sub.name}"},
+            {**body, "revision": "1:1|1:1"},
+            {**body, "revision": None},
+        ):
+            self.request("/api/subtitles", bad, expected=400)
+        self.assertEqual((sub.read_text(), unknown.read_text()), ("moved", "moved"))
+
+    def test_changed_or_missing_files_are_refused(self):
+        sub = self.add("E1", "fixed")
+        row = self.row(sub)
+        backup = self.work.backup(sub)
+        backup.rename(backup.with_suffix(".away"))
+        self.refused(row, sub, "original")
+        backup.with_suffix(".away").rename(backup)
+        (self.season / "E1.mkv").rename(self.season / "other.mkv")
+        self.refused(row, sub, "gone")
+        (self.season / "other.mkv").rename(self.season / "E1.mkv")
+        sub.write_text("from Bazarr")
+        self.assertIn("changed", self.undo(row, expected=400)["error"])
+        self.assertEqual(sub.read_text(), "from Bazarr")
+        sub.unlink()
+        self.refused(row, sub, "gone")
+        shutil.rmtree(self.season)
+        self.refused(row, sub, "gone")
+
+    def test_only_the_folder_being_checked_is_busy(self):
+        sub = self.add("E1", "fixed")
+        far = self.add("E1", "fixed", folder=self.library / "Example Show/Season 02")
+        rows = self.row(sub), self.row(far)
+
+        def during_the_check(folder):
+            self.refused(rows[0], sub, "checking")
+            self.undo(rows[1])
+
+        work = SimpleNamespace(state=self.state, folder=during_the_check)
+        self.assertEqual(list(subtitles.scan(work, [self.season])), [True])
+        self.assertEqual(far.read_text(), "first")
+        self.undo(rows[0])
+        self.assertEqual(sub.read_text(), "first")
+
+    def test_undo_is_offered_only_where_it_can_work(self):
+        sub = self.add("E1", "fixed")
+        replaced = self.add("E2", "fixed", downloads=1)
+        requested = self.add("E3", "requested", downloads=1)
+        outside = self.add("E4", "fixed", folder=self.state.parent / "elsewhere")
+        row = self.row(sub)
+        self.assertTrue(row["undo"])
+        for other in (replaced, requested, outside):
+            self.assertFalse(self.row(other)["undo"])
+            self.undo(self.row(other), expected=400)
+        for mode in ("check", "off"):
+            self.mode(mode)
+            self.assertFalse(self.row(sub)["undo"])
+            self.refused(row, sub, "cannot be undone")
+        self.mode("fix")
+        with patch("os.statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+            found = subtitles.results(subtitle_settings(), self.state)
+        self.assertFalse(any(f["undo"] for f in found["files"]))
+
+    def test_a_failed_write_keeps_the_repair(self):
+        sub = self.add("E1", "fixed")
+        with patch.object(Path, "write_bytes", side_effect=PermissionError):
+            self.refused(self.row(sub), sub, "Could not write")
+        self.assertEqual(len(list(self.season.iterdir())), 2)
