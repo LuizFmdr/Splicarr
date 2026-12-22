@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 import time
 from functools import partial
 from pathlib import Path
@@ -22,6 +23,9 @@ from .disc import (
 
 PATIENCE = 24 * 3600
 
+# The server and the sole worker share a process. Serialize taking a decision with Undo.
+request_lock = threading.Lock()
+
 
 def save(path, value):
     tmp = path.with_suffix(".tmp")
@@ -30,7 +34,11 @@ def save(path, value):
         stream.flush()
         os.fsync(stream.fileno())
     tmp.replace(path)
-    fd = os.open(path.parent, os.O_RDONLY)
+    sync_directory(path.parent)
+
+
+def sync_directory(folder):
+    fd = os.open(folder, os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
@@ -279,44 +287,72 @@ def record(app, token, rows):
     }
 
 
+def revision(record):
+    """Detect changes to hidden queue IDs and cuts as well as visible fields."""
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+def request_id(request):
+    # Also support withdrawing requests written before unique IDs were introduced.
+    return request.get("requestId") or revision(request)
+
+
+def activate(app, job, rows, request):
+    for item in pending(job):
+        if item.pop("submitting", None):
+            item.pop("command", None)
+    for field in ("reason", "since", "errors", "approved"):
+        job.pop(field, None)
+    action = request["action"]
+    if action in ("approve", "choose"):
+        # A decision belongs to the queue the reviewer saw, even across dry runs.
+        job["identity"] = request.get("identity")
+        job.pop("picks", None)
+        job.pop("choices", None)
+        if action == "approve":
+            job["approved"] = request["items"]
+        else:
+            job.update(picks=request["items"], choices=request["choices"])
+    elif rows and not job.get("picks"):
+        job["identity"] = identity(rows, app)
+    job.update(status="active", replan=True, lastRequestId=request_id(request))
+
+
 def apply_requests(app, jobs, groups, cfg):
     """Apply Review decisions here so that only the worker ever writes job records."""
     tokens = {ticket(app.app, token): token for token in groups}
     for file in sorted(cfg.state.glob(f"requests/{app.app}-*.json")):
         key = file.stem
-        request = json.loads(file.read_text())
+        try:
+            request = json.loads(file.read_text())
+        except FileNotFoundError:
+            continue  # Withdrawn since the directory scan.
         job = jobs.get(key)
-        action = request["action"]
-        decided = action in ("approve", "choose")
-        if decided and (not job or job["status"] in ("complete", "ignored")):
-            if key not in tokens:
+        # A crash after saving the job can leave its consumed request on disk.
+        taken = job and job.get("lastRequestId") == request_id(request)
+        decided = request["action"] in ("approve", "choose")
+        rows = groups.get(tokens.get(key))
+        if not taken and decided and (not job or job["status"] in ("complete", "ignored")):
+            if not rows:
                 continue
-            job = record(app, tokens[key], groups[tokens[key]])
-        if job and (job["status"] == "review" or decided and job["status"] == "waiting"):
-            sent = [i for i in pending(job) if i.get("submitting")]
-            # Never send a file again while an earlier import might still be copying it.
-            if sent and app.importing():
-                continue
-            for item in sent:
-                item.pop("submitting")
-                item.pop("command", None)
-            for field in ("reason", "since", "errors", "approved"):
-                job.pop(field, None)
-            if decided:
-                # A decision belongs to the queue the reviewer saw, even across dry runs.
-                job["identity"] = request.get("identity")
-                for field in ("picks", "choices"):
-                    job.pop(field, None)
-            elif key in tokens and not job.get("picks"):
-                job["identity"] = identity(groups[tokens[key]], app)
-            job.update(status="active", replan=True)
-            if action == "approve":
-                job["approved"] = request["items"]
-            if action == "choose":
-                job.update(picks=request["items"], choices=request["choices"])
-            jobs[key] = job
-            save(cfg.state / (key + ".json"), job)
-        file.unlink()
+            job = record(app, tokens[key], rows)
+        eligible = (
+            not taken
+            and job
+            and (job["status"] == "review" or decided and job["status"] == "waiting")
+        )
+        # Keep the lock free during the potentially slow network call.
+        if eligible and any(i.get("submitting") for i in pending(job)) and app.importing():
+            continue
+        with request_lock:
+            if not file.exists() or json.loads(file.read_text()) != request:
+                continue  # Withdrawn or replaced while checking the importing app.
+            if eligible:
+                activate(app, job, rows, request)
+                jobs[key] = job
+                save(cfg.state / (key + ".json"), job)
+            file.unlink()
+            sync_directory(file.parent)
 
 
 def preview(app, groups, cfg):
