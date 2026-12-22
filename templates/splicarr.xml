@@ -21,4 +21,6 @@
   <Config Name="Web interface" Target="8790" Default="8790" Mode="tcp" Type="Port" Display="always" Required="true" Description="Private HTTP interface for the administrator.">8790</Config>
   <Config Name="Web port inside container" Target="WEB_PORT" Type="Variable" Display="advanced" Required="true" Default="8790">8790</Config>
   <Config Name="Credentials directory" Target="/keys" Mode="ro" Type="Path" Display="always" Required="true" Description="Create a file named web containing a strong unique password of at least 12 printable ASCII characters. Username is admin." Default="/mnt/user/appdata/splicarr/keys">/mnt/user/appdata/splicarr/keys</Config>
+  <Config Name="Subtitle check" Target="SUBTITLES" Type="Variable" Display="advanced" Required="false" Default="off|check|fix" Description="Check external subtitles against the sound. Needs the library mount.">off</Config>
+  <Config Name="Library" Target="/library" Mode="rw" Type="Path" Display="advanced" Required="false" Description="Library for the subtitle check. To let Bazarr replace wrong downloads, mount it at the path Bazarr uses and set LIBRARY to that path."/>
 </Container>

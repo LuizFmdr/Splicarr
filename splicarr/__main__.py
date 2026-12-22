@@ -7,8 +7,10 @@ import os
 import threading
 import time
 
+from . import subtitles
 from .arr import Arr
 from .config import number, path, settings
+from .config import subtitles as subtitle_settings
 from .disc import Review
 from .web import Server
 from .worker import poll
@@ -56,7 +58,10 @@ def main():
         "command",
         nargs="?",
         default="serve",
-        choices=("serve", "once", "status", "review", "health"),
+        choices=("serve", "once", "status", "review", "health", "subtitles"),
+    )
+    parser.add_argument(
+        "folder", nargs="?", help="with subtitles: check this folder now instead of reporting"
     )
     args = parser.parse_args()
     os.umask(0o027)
@@ -67,10 +72,22 @@ def main():
     if args.command in ("status", "review"):
         status(state, args.command == "review")
         return 0
+    if args.command == "subtitles":
+        if not args.folder:
+            subtitles.report(state)
+            return 0
+        cfg = subtitle_settings()
+        if not cfg:
+            raise ValueError("Set SUBTITLES to check or fix")
+        folder = path("folder", None, {"folder": args.folder})
+        if not any(folder.is_relative_to(root) for root in cfg.library) or not folder.is_dir():
+            raise ValueError("The folder must be inside LIBRARY")
+        return int(not all(subtitles.scan(subtitles.checker(cfg, state), [folder])))
+    subs = subtitle_settings() if args.command == "serve" else None
     port = number("WEB_PORT", 0) if args.command == "serve" else 0
     if port > 65535:
         raise ValueError("Invalid WEB_PORT")
-    settings(allow_empty=bool(port))
+    settings(allow_empty=bool(port or subs))
     wake = threading.Event()
     errors = {}
     with (state / "lock").open("a") as lock:
@@ -80,9 +97,11 @@ def main():
             server = Server((os.getenv("WEB_BIND", "127.0.0.1"), port), password, wake, errors)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             print("Splicarr UI listening on port", port)
+        if subs:
+            threading.Thread(target=subtitles.watch, args=(subs, state), daemon=True).start()
         while True:
             wake.clear()
-            cfg = settings(allow_empty=bool(port))
+            cfg = settings(allow_empty=bool(port or subs))
             failed = False
             for endpoint in cfg.apps:
                 if wake.is_set():
