@@ -18,6 +18,8 @@ from .worker import poll
 
 def show(job):
     print(job["id"], job["status"], json.dumps(job["label"]), json.dumps(job.get("reason", "")))
+    if "raw" in job:
+        print("  raw import", json.dumps(job["raw"]["file"]["path"]))
     for item in job.get("items", []):
         state = item.get("done") or ("check import" if item.get("submitting") else "pending")
         print(" ", state, json.dumps(item["name"]), "<-", json.dumps(item["playlist"]))
@@ -48,7 +50,9 @@ def status(state, review_only):
         print(name, "live jobs")
         for file in sorted(state.glob(name + "-*.json")):
             job = json.loads(file.read_text())
-            if job["status"] == "review" or (not review_only and job["status"] != "ignored"):
+            # A live plan is a raw import that waits for an approval.
+            held = job["status"] in ("review", "planned")
+            if held or (not review_only and job["status"] != "ignored"):
                 show(job)
 
 
