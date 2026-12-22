@@ -25,7 +25,7 @@ cd Splicarr
 
 For a new installation, start in dry run and connect the apps from the browser. The optional interface is a private, single-administrator development service. It uses [Python’s built-in HTTP server](https://docs.python.org/3/library/http.server.html) and a login page like Sonarr and Radarr. Signing in sets an HttpOnly session cookie, which lasts until the browser closes, or 30 days with **Remember me**. Sessions are kept in memory, so a restart signs everyone out. Keep it on loopback or behind a trusted HTTPS reverse proxy. Do not expose the HTTP port to the internet or send passwords over an untrusted network.
 
-Create separate, private directories outside this checkout for keys, state and staging. Create a plain file named `web` in the keys directory containing a unique, randomly generated password of at least 12 printable ASCII characters. Give the container user read access to that file and downloads and write access to state and staging. Adapt these paths and the user to your system.
+Create separate, private directories outside this checkout for keys, state and staging. Create a plain file named `web` in the keys directory containing a unique, randomly generated password of at least 12 printable ASCII characters. You can set `WEB_PASSWORD` instead, as the Unraid template does. Anyone who can inspect the container can read that variable. Give the container user read access to the password file and downloads and write access to state and staging. Adapt these paths and the user to your system.
 
 ```sh
 docker build -t splicarr:local .
@@ -39,7 +39,7 @@ docker run -d --name splicarr \
   -v /srv/media/staging:/stage:rw splicarr:local
 ```
 
-1. Open [Splicarr](http://127.0.0.1:8790/) locally. Sign in as `admin` with the password from the file. **Log out** is at the top right. Restart after changing that file.
+1. Open [Splicarr](http://127.0.0.1:8790/) locally. Sign in as `admin` with your password. **Log out** is at the top right. Restart after changing the file.
 2. In **Settings → Connect**, choose Sonarr or Radarr. Enter the base URL, API key and both path mappings. **Test** checks the app identity and credentials using its status endpoint. **Save** applies changes at the next poll. Use **Show Advanced** to restrict client names.
 3. Visit **Activity → Queue** to follow releases from download to import, running jobs first. Blu-ray downloads appear as soon as Sonarr or Radarr lists them, with progress and time left. Splicarr goes by the release name and quality until the download finishes, so they show as labelled or possible discs. Downloads that are clearly something else, such as WEB-DL or x264 releases, are left out. Select a title to see the playlist mapping. **Review** lists dry-run plans to approve and held jobs. When only the match is unclear, **Choose** lets you pick the playlist for the movie or for each episode. **History** shows completed live jobs. **System → Status** reports worker health, staging space and poll results.
 4. In **Settings → General**, review the reserve and advanced polling options. After checking the plans, choose **Approve** in **Review** for each existing download you want imported. Then clear **Dry Run**, click **Save Changes** and confirm to enable live processing. A settings change does not interrupt work already running.
@@ -107,7 +107,8 @@ For continuous monitoring, replace `--rm --name splicarr-check` with `-d --name 
 | --- | --- | --- |
 | `WEB_PORT` | 0 | A positive port enables the UI in serve mode. The Unraid draft uses 8790. |
 | `WEB_BIND` | `127.0.0.1` locally, `0.0.0.0` in Docker | Listen address inside the process namespace. Limit host exposure separately. |
-| `WEB_PASSWORD_FILE` | `/keys/web` | Required when the web interface is enabled. |
+| `WEB_PASSWORD` | empty | Web interface password. Takes priority over the file. |
+| `WEB_PASSWORD_FILE` | `/keys/web` | Required when the web interface is enabled and `WEB_PASSWORD` is empty. |
 | `SONARR_URL`, `RADARR_URL` | empty | A blank URL disables that app. Headless mode requires at least one configured app. |
 | `SONARR_KEY_FILE`, `RADARR_KEY_FILE` | `/keys/sonarr`, `/keys/radarr` | Read-only API key files. Restart after rotation. |
 | `DOWNLOADS`, `STAGE`, `STATE` | `/downloads`, `/stage`, `/state` | Absolute, separate existing directories inside the worker. Use a private local filesystem with locking and atomic rename for state. |
@@ -149,7 +150,7 @@ Stop the worker to pause. Keep state and staging together for recovery. Treat re
 
 ## Development
 
-Run `python3 -B -m unittest -v` on Linux or macOS with Python 3.11 or newer. The media integration test skips when tools are missing. Run `sh test-container.sh` to build locally and run the full suite with no external network at test time. Tests generate their own playlists, clips and queue data. The real remux test uses a generated 1080p stream. Import tests simulate the v3 APIs. The GitHub Actions test workflow checks JavaScript syntax and runs the container suite on pull requests and pushes to `main`. It builds the image locally on the runner and does not publish it.
+Run `python3 -B -m unittest -v` on Linux or macOS with Python 3.11 or newer. The media integration test skips when tools are missing. Run `sh test-container.sh` to build locally and run the full suite with no external network at test time. Tests generate their own playlists, clips and queue data. The real remux test uses a generated 1080p stream. Import tests simulate the v3 APIs. The GitHub Actions test workflow checks JavaScript syntax and runs the container suite on pull requests and pushes to `main`. It builds the image locally on the runner and does not publish it. Pushing a `v*` tag runs the publish workflow, which builds and tests the image, pushes it to `ghcr.io/luizfmdr/splicarr` and creates a prerelease.
 
 See the [release checklist](RELEASE.md) for integration tests, image distribution and Unraid submission steps. Please [report issues](https://github.com/LuizFmdr/Splicarr/issues) with redacted diagnostics and reproducible steps.
 
