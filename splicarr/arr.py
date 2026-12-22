@@ -17,8 +17,8 @@ def disc_guess(row):
     quality = (row.get("quality") or {}).get("quality") or {}
     if quality.get("name") == "BR-DISK":
         return "likely"
-    # Sonarr has no quality for discs. It files them with ordinary Blu-ray encodes.
-    source = quality.get("source", "unknown") in ("bluray", "unknown")
+    # Sonarr has no quality for discs. It files them with ordinary Blu-ray and DVD encodes.
+    source = quality.get("source", "unknown") in ("bluray", "dvd", "unknown")
     return "possible" if source and not NOT_DISC.search(row.get("title", "")) else None
 
 

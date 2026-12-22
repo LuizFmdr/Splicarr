@@ -190,6 +190,11 @@ class WorkerTests(unittest.TestCase):
             partial = output.with_suffix(".partial")
             partial.write_bytes(b"x" * 48)
             look()
+            parts = output.with_suffix(".dvd")
+            parts.mkdir()
+            (parts / "title.vob").write_bytes(b"x" * 48)
+            look()
+            shutil.rmtree(parts)
             partial.unlink()
             return self.write_video(source, output)
 
@@ -202,8 +207,8 @@ class WorkerTests(unittest.TestCase):
         with patch.object(worker.media, "inspect", side_effect=inspect):
             self.start()
         look()
-        steps = [("analyzing", None), ("remuxing", 0.25), ("importing", None), ("complete", None)]
-        self.assertEqual(seen, steps)
+        steps = [("analyzing", None), ("remuxing", 0.25), ("remuxing", 0.5)]
+        self.assertEqual(seen, [*steps, ("importing", None), ("complete", None)])
 
     def test_web_shows_a_delayed_job_as_waiting(self):
         self.cfg = replace(self.cfg, reserve=10**20)
