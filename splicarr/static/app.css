@@ -315,6 +315,13 @@ td small {
   text-overflow: ellipsis;
   overflow: hidden;
 }
+td.actions {
+  text-align: right;
+}
+.actions .btn {
+  padding: 5px 10px;
+  margin-right: 8px;
+}
 .badge svg {
   width: 16px;
   height: 16px;
@@ -601,9 +608,14 @@ dd {
     padding: 11px 5px;
   }
   .title {
-    max-width: 145px;
+    max-width: 135px;
+  }
+  .actions .btn {
+    margin-right: 0;
+    padding: 5px 8px;
   }
   .optional,
+  .actions [data-job],
   td .app span {
     display: none;
   }

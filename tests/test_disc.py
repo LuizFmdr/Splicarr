@@ -70,7 +70,14 @@ class Tests(unittest.TestCase):
         (self.root / "link").symlink_to("/")
         with self.assertRaises(disc.Review):
             locate([{"outputPath": "/incoming/link"}], remote, self.root)
-        with self.assertRaises(disc.Review):
+        self.assertEqual(disc.discover(self.root), [])
+        make_pl(self.bd, 1, (1, 600))
+        with self.assertRaisesRegex(disc.Review, "symlink"):
+            disc.discover(self.root)
+
+    def test_reject_linked_disc(self):
+        (self.root / "BDMV").symlink_to("/")
+        with self.assertRaisesRegex(disc.Review, "symlink"):
             disc.discover(self.root)
 
     def test_reject_incomplete_media(self):

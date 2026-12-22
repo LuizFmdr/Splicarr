@@ -50,13 +50,17 @@ class WorkerTests(unittest.TestCase):
             "downloadId": "sample",
         }
         self.film = {"id": 1, "hasFile": False, "title": "Feature", "runtime": 100, "year": 2001}
-        self.rows = []
+        # The app always lists something here. An empty queue means it is still starting.
+        self.other = {"status": "downloading", "sizeleft": 1, "downloadId": "other"}
+        self.rows = [self.other]
         self.posts = []
+        self.commands = []
         self.app.api = Mock(side_effect=self.api)
+        self.info = {"tracks": [{"type": "audio", "properties": {"language": "eng"}}]}
         self.convert = Mock(side_effect=self.write_video)
         for name, method in [
             ("convert", self.convert),
-            ("inspect", Mock(return_value=(192, {}, 1080))),
+            ("inspect", Mock(return_value=(192, self.info, 1080))),
         ]:
             ctx = patch.object(worker.media, name, method)
             ctx.start()
@@ -64,7 +68,7 @@ class WorkerTests(unittest.TestCase):
 
     def write_video(self, source, output, *args):
         output.write_bytes(b"video")
-        return ["eng"]
+        return []
 
     def api(self, endpoint, body=None, **params):
         if endpoint == "queue":
@@ -75,6 +79,8 @@ class WorkerTests(unittest.TestCase):
             return [{"name": "English", "id": 1}]
         if endpoint == "qualitydefinition":
             return [{"quality": {"name": "Remux-1080p"}}]
+        if endpoint == "command" and body is None:
+            return self.commands
         if endpoint == "command":
             self.assertTrue(self.job()["items"][0]["submitting"])
             self.posts.append(body)
@@ -225,6 +231,170 @@ class WorkerTests(unittest.TestCase):
         self.start()
         self.assertIn("space", self.job()["reason"])
         self.convert.assert_not_called()
+        self.cfg = replace(self.cfg, reserve=0)
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertNotIn("reason", self.job())
+
+    def test_delays_reach_review_after_a_day(self):
+        self.cfg = replace(self.cfg, reserve=10**20)
+        self.start()
+        with patch("time.time", return_value=10**10):
+            self.poll()
+        self.assertEqual(self.job()["status"], "review")
+
+    def test_empty_queue_keeps_the_release_and_the_baseline(self):
+        """An app that just restarted lists nothing until it has asked its clients."""
+        self.rows.clear()
+        self.poll()
+        self.rows.append(dict(self.row, downloadId="old"))
+        self.poll()
+        self.poll()
+        self.assertFalse(list(self.cfg.state.glob("radarr-*.json")))
+        self.cfg = replace(self.cfg, grace_seconds=120)
+        self.rows.append(self.row)
+        self.poll()
+        self.assertEqual(self.job()["status"], "waiting")
+        rows = list(self.rows)
+        self.rows.clear()
+        self.poll()
+        self.rows.extend(rows)
+        self.cfg = replace(self.cfg, grace_seconds=0)
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertEqual(len(self.posts), 1)
+
+    def test_outage_after_remux_reuses_the_staged_file(self):
+        def outage(endpoint, *args, **kwargs):
+            if endpoint == "language":
+                raise TimeoutError
+            return self.api(endpoint, *args, **kwargs)
+
+        self.app.api.side_effect = outage
+        self.start()
+        self.assertEqual(self.job()["status"], "active")
+        self.app.api.side_effect = self.api
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.convert.assert_called_once()
+        self.assertEqual(len(self.posts), 1)
+
+    def test_slow_import_is_not_a_failure(self):
+        def slow(endpoint, *args, **kwargs):
+            if endpoint == "command/3":
+                return {"status": "started"}
+            return self.api(endpoint, *args, **kwargs)
+
+        self.app.api.side_effect = slow
+        with patch("time.sleep"):
+            self.start()
+        self.assertEqual(self.job()["status"], "active")
+        self.app.api.side_effect = self.api
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertEqual(len(self.posts), 1)
+
+    def test_ordinary_downloads_never_reach_review(self):
+        plain = self.cfg.downloads / "Plain"
+        plain.mkdir()
+        (plain / "film.mkv").symlink_to("/dev/null")
+        (self.cfg.downloads / "single.mkv").symlink_to("/dev/null")
+        self.poll()
+        for n, path in enumerate(("/incoming/Plain", "/incoming/single.mkv", "/usenet/Film")):
+            self.rows.append(dict(self.row, outputPath=path, downloadId=str(n)))
+        self.poll()
+        states = [json.loads(p.read_text()) for p in self.cfg.state.glob("radarr-*.json")]
+        self.assertEqual([j["status"] for j in states], ["ignored", "ignored"])
+        self.assertEqual(self.app.skipped, 1)
+
+    def request(self, action, **extra):
+        folder = self.cfg.state / "requests"
+        folder.mkdir(exist_ok=True)
+        key = worker.ticket("radarr", "sample")
+        worker.save(folder / (key + ".json"), {"action": action, **extra})
+
+    def approve(self):
+        """Preview an old completion and approve its plan before the first live poll."""
+        self.rows.append(self.row)
+        report = worker.poll(self.app, replace(self.cfg, dry_run=True), Mock())
+        self.request("approve", items=report[0]["items"])
+
+    def test_approved_plan_runs_despite_the_baseline(self):
+        self.approve()
+        worker.poll(self.app, replace(self.cfg, dry_run=True), Mock())
+        self.assertFalse(self.posts)
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertEqual(len(self.posts), 1)
+        self.assertFalse(list((self.cfg.state / "requests").iterdir()))
+
+    def test_approval_covers_only_the_plan_that_was_shown(self):
+        self.approve()
+        self.pl.unlink()
+        make_pl(self.bd, 2, (1, 6001))
+        self.poll()
+        self.assertIn("since approval", self.job()["reason"])
+        self.assertTrue(self.job()["items"][0]["playlist"].endswith("00002.mpls"))
+        self.assertFalse(self.posts)
+
+    def test_retry_matches_again(self):
+        extra = make_pl(self.bd, 2, (2, 5999))
+        self.start()
+        self.assertEqual(self.job()["status"], "review")
+        extra.unlink()
+        self.poll()
+        self.assertEqual(self.job()["status"], "review")
+        self.request("retry")
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+
+    def test_retry_accepts_a_changed_queue(self):
+        def rename(*args):
+            self.row["title"] = "Renamed"
+            return self.write_video(*args)
+
+        self.convert.side_effect = rename
+        self.start()
+        self.assertIn("queue changed", self.job()["reason"])
+        self.request("retry")
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.convert.assert_called_once()
+
+    def test_retry_resends_only_when_no_import_is_running(self):
+        def failed(endpoint, *args, **kwargs):
+            if endpoint == "command/3":
+                return {"status": "failed"}
+            return self.api(endpoint, *args, **kwargs)
+
+        self.app.api.side_effect = failed
+        self.start()
+        self.assertIn("command failed", self.job()["reason"])
+        self.app.api.side_effect = self.api
+        self.commands = [{"name": "ManualImport", "status": "started"}]
+        self.request("retry")
+        self.poll()
+        self.assertEqual(self.job()["status"], "review")
+        self.assertEqual(len(self.posts), 1)
+        self.commands = [{"name": "ManualImport", "status": "failed"}]
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertEqual(len(self.posts), 2)
+        self.convert.assert_called_once()
+
+    def test_retry_never_replaces_a_library_file(self):
+        def race(*args):
+            self.imported()
+            return self.write_video(*args)
+
+        self.convert.side_effect = race
+        self.start()
+        self.assertEqual(self.job()["status"], "review")
+        self.request("retry")
+        self.poll()
+        self.assertEqual(self.job()["items"][0]["done"], "already present")
+        self.assertFalse(self.posts)
+        self.assertFalse(list(self.cfg.stage.iterdir()))
 
     def test_sonarr_season_and_payload(self):
         make_pl(self.bd, 1, (1, 1400))

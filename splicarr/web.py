@@ -24,35 +24,46 @@ FILES = {
 }
 
 
+def shown(item):
+    # Keep download IDs, raw queue fields and credentials off the wire.
+    fields = ("name", "playlist", "output", "done", "command", "submitting", "warnings")
+    return {k: item[k] for k in fields if k in item}
+
+
+def load(file):
+    """Return None when the worker removed the file after it was listed."""
+    try:
+        return json.loads(file.read_text()), file.stat().st_mtime
+    except FileNotFoundError:
+        return None, 0
+
+
 def jobs(cfg):
     for app in APPS:
         name = app.lower()
         preview = cfg.state / (name + ".preview.json")
         sources = []
-        if cfg.dry_run and preview.exists() and any(a.name == name for a in cfg.apps):
+        if preview.exists() and any(a.name == name for a in cfg.apps):
             sources.append((preview, True))
         sources.extend((p, False) for p in cfg.state.glob(name + "-*.json"))
         for file, dry in sources:
-            data = json.loads(file.read_text())
-            for job in data if dry else [data]:
-                if job["status"] == "ignored":
+            data, updated = load(file)
+            for job in (data if dry else [data]) if data else []:
+                request = load(cfg.state / "requests" / (job["id"] + ".json"))[0] or {}
+                action = request.get("action")
+                approved = dry and action == "approve"
+                if job["status"] == "ignored" or dry and not (cfg.dry_run or approved):
                     continue
-                # Keep download IDs, raw queue fields and credentials off the wire.
                 yield {
+                    "id": job["id"],
+                    "request": action if approved or not dry and action == "retry" else None,
                     "app": name,
                     "preview": dry,
-                    "updated": file.stat().st_mtime,
+                    "updated": updated,
                     "status": job["status"],
                     "label": job["label"],
                     "reason": job.get("reason", ""),
-                    "items": [
-                        {
-                            k: i[k]
-                            for k in ("name", "playlist", "output", "done", "command", "submitting")
-                            if k in i
-                        }
-                        for i in job.get("items", [])
-                    ],
+                    "items": [shown(i) for i in job.get("items", [])],
                 }
 
 
@@ -66,6 +77,7 @@ def snapshot(errors):
         polls[endpoint.name] = {
             "last": ok.stat().st_mtime if ok.exists() else None,
             "error": errors.get(endpoint.name),
+            "skipped": int(ok.read_text() or 0) if ok.exists() else 0,
         }
     beat = cfg.state / "heartbeat"
     return {
@@ -142,6 +154,30 @@ def change(body, test=False):
     return {"message": "Saved. Changes apply at the next poll."}
 
 
+def act(body):
+    """Leave a request for the worker, which owns the job records."""
+    cfg = settings(allow_empty=True)
+    action = body.get("action") if isinstance(body, dict) else None
+    wanted = {"approve": (True, "planned"), "retry": (False, "review")}.get(str(action))
+    listed = [j for j in jobs(cfg) if (j["preview"], j["status"]) == wanted]
+    job = next((j for j in listed if j["id"] == body.get("id")), None)
+    if not job or job["items"] != body.get("items"):
+        raise ValueError("This release changed. Refresh and check it again.")
+    request = {"action": action}
+    if action == "approve":
+        plans = load(cfg.state / (job["app"] + ".preview.json"))[0] or []
+        plan = next((p for p in plans if p["id"] == job["id"]), {}).get("items", [])
+        if [shown(i) for i in plan] != body["items"]:
+            raise ValueError("This release changed. Refresh and check it again.")
+        request["items"] = plan
+    folder = cfg.state / "requests"
+    folder.mkdir(mode=0o750, exist_ok=True)
+    save(folder / (job["id"] + ".json"), request)
+    done = "Approved." if action == "approve" else "Retry requested."
+    when = "when Dry Run is off" if cfg.dry_run else "at the next poll"
+    return {"message": f"{done} It runs {when}."}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -187,7 +223,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorized():
             return
-        if self.path not in ("/api/settings", "/api/test"):
+        if self.path not in ("/api/settings", "/api/test", "/api/jobs"):
             return self.reply(404, {})
         if (
             self.headers.get("X-Splicarr") != "1"
@@ -203,7 +239,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = change(body, test=True)
             else:
                 with self.server.mutex:
-                    result = change(body)
+                    result = act(body) if self.path == "/api/jobs" else change(body)
                 self.server.wake.set()
         except ValueError as error:
             return self.reply(400, {"error": str(error)})

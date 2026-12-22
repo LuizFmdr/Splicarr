@@ -1,6 +1,7 @@
 """Run media tools against trusted paths and validate their output."""
 
 import json
+import os
 import subprocess
 import time
 from collections import Counter
@@ -21,9 +22,16 @@ def run(args, heartbeat, timeout=7200):
                     proc.kill()
                     proc.communicate()
                     raise Review("media tool timeout") from None
-    if proc.returncode:
-        raise Review(f"{args[0]} exit {proc.returncode}")
+    # mkvmerge exits 1 when it finished with warnings. Callers validate the result.
+    if proc.returncode and not (args[0] == "mkvmerge" and proc.returncode == 1):
+        detail = " ".join(messages(text, "Error"))
+        raise Review(f"{args[0]} exit {proc.returncode} {detail}".strip())
     return text
+
+
+def messages(output, kind):
+    lines = output.decode(errors="replace").splitlines()
+    return [line[:300] for line in lines if line.startswith(kind)][:5]
 
 
 def identify(path, heartbeat):
@@ -66,11 +74,23 @@ def convert(playlist, output, info, heartbeat):
     require(not output.exists(), "staged file already exists, inspect before retry")
     partial.unlink(missing_ok=True)
     audio = ",".join(str(t["id"]) for t in info["tracks"] if t["type"] == "audio")
-    run(
-        ["mkvmerge", "--quiet", "-o", str(partial), "--audio-tracks", audio, str(playlist)],
-        heartbeat,
-    )
-    result = identify(partial, heartbeat)
+    try:
+        text = run(
+            ["mkvmerge", "--quiet", "-o", str(partial), "--audio-tracks", audio, str(playlist)],
+            heartbeat,
+        )
+        validate(playlist, partial, info, heartbeat)
+        # A restart trusts the final name, so the data must reach the disk first.
+        with partial.open("rb") as stream:
+            os.fsync(stream.fileno())
+        partial.rename(output)
+    finally:
+        partial.unlink(missing_ok=True)
+    return messages(text, "Warning")
+
+
+def validate(playlist, path, info, heartbeat):
+    result = identify(path, heartbeat)
     require(tracks(info) == tracks(result), "track count, language or channel mismatch")
     expected = sum(ch["num_entries"] for ch in info.get("chapters", []))
     require(
@@ -86,7 +106,7 @@ def convert(playlist, output, info, heartbeat):
                 "format=duration",
                 "-of",
                 "json",
-                str(partial),
+                str(path),
             ],
             heartbeat,
             240,
@@ -95,7 +115,3 @@ def convert(playlist, output, info, heartbeat):
     require(
         abs(float(probe["format"]["duration"]) - length(parse(playlist))) < 2, "runtime mismatch"
     )
-    partial.rename(output)
-    return [
-        t["properties"].get("language", "und") for t in result["tracks"] if t["type"] == "audio"
-    ]

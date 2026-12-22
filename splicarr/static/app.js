@@ -101,7 +101,7 @@ function matching(view) {
     view === "history"
       ? j.status === "complete"
       : view === "review"
-        ? j.status === "review"
+        ? ["review", "planned"].includes(j.status)
         : j.status !== "complete",
   );
 }
@@ -167,6 +167,45 @@ function popup(title, body, actions = "") {
   modal.querySelectorAll("[data-close]").forEach((el) => (el.onclick = () => modal.close()));
   modal.showModal();
 }
+const actions = {
+  approve: ["check", "Approve", "Approved"],
+  retry: ["refresh", "Retry", "Requested"],
+};
+function action(j) {
+  const name =
+    j.preview && j.status === "planned"
+      ? "approve"
+      : !j.preview && j.status === "review"
+        ? "retry"
+        : "";
+  if (!name) return "";
+  const [ico, label, sent] = actions[name];
+  return (
+    '<button class="btn" data-act="' +
+    name +
+    '" aria-label="' +
+    esc((j.request ? sent : label) + " " + j.label) +
+    '"' +
+    (j.request ? " disabled" : "") +
+    ">" +
+    icon(ico) +
+    (j.request ? sent : label) +
+    "</button>"
+  );
+}
+async function act(j, button) {
+  button.disabled = true;
+  try {
+    const r = await api("jobs", { id: j.id, action: button.dataset.act, items: j.items });
+    if (modal.open) modal.close();
+    await load();
+    message(r.message);
+  } catch (e) {
+    if (modal.open) modal.close();
+    button.disabled = false;
+    message(e.message, true);
+  }
+}
 function detail(j) {
   popup(
     j.label,
@@ -190,14 +229,22 @@ function detail(j) {
             "<small>" +
             esc(i.done || (i.submitting ? "Check import" : "Pending")) +
             (i.command ? " · Command " + esc(i.command) : "") +
-            "</small></div>",
+            "</small>" +
+            (i.warnings || []).map((w) => '<p class="warn">' + esc(w) + "</p>").join("") +
+            "</div>",
         )
         .join("") +
       (j.status === "review"
-        ? "<p>Check the source and the importing app’s history before taking manual action. Held jobs stay on hold.</p>"
-        : ""),
-    '<button class="btn push" data-close>Close</button>',
+        ? j.preview
+          ? "<p>Dry runs check this release again at every poll.</p>"
+          : "<p>Check the importing app’s history first. Retry matches the release again, reuses a finished MKV and never replaces a library file.</p>"
+        : j.status === "planned"
+          ? "<p>Approve this exact plan to run it once Dry Run is off.</p>"
+          : ""),
+    '<span class="push"></span><button class="btn" data-close>Close</button>' + action(j),
   );
+  const button = modal.querySelector("[data-act]");
+  if (button) button.onclick = () => act(j, button);
 }
 const badges = {
   review: ["review", "warn", "Review"],
@@ -232,7 +279,7 @@ function rows() {
       : q || filter
         ? "Try a different search or app filter."
         : page === "review"
-          ? "Ambiguous matches and import issues will appear here."
+          ? "Plans to approve, ambiguous matches and import issues will appear here."
           : page === "history"
             ? "Completed live jobs will appear here."
             : "Waiting for completed Blu-ray folders in your connected apps.";
@@ -297,7 +344,9 @@ function rows() {
           (j.preview && j.status !== "planned" ? "<small>Preview</small>" : "") +
           '</td><td class="time muted">' +
           when(j.updated) +
-          '</td><td><button data-job="' +
+          '</td><td class="' + (page === "review" ? "actions" : "") + '">' +
+          (page === "review" ? '<span data-row="' + n + '">' + action(j) + "</span>" : "") +
+          '<button data-job="' +
           n +
           '" aria-label="View release details">' +
           icon("next") +
@@ -309,6 +358,9 @@ function rows() {
   content
     .querySelectorAll("[data-job]")
     .forEach((el) => (el.onclick = () => detail(list[Number(el.dataset.job)])));
+  content
+    .querySelectorAll("[data-row] [data-act]")
+    .forEach((el) => (el.onclick = () => act(list[Number(el.parentElement.dataset.row)], el)));
   content.querySelectorAll("[data-order]").forEach(
     (el) =>
       (el.onclick = () => {
@@ -375,7 +427,7 @@ async function commit(patch, button) {
   if (
     live &&
     !confirm(
-      "Enable live remux and copy imports? The first live poll excludes already completed downloads. Work already in progress continues.",
+      "Enable live remux and copy imports? The first live poll excludes already completed downloads you have not approved. Work already in progress continues.",
     )
   )
     return;
@@ -586,7 +638,12 @@ function status() {
             ? "Not configured"
             : (p.error ? '<span class="warn">' + esc(p.error) + "</span> · " : "") +
               "Last successful poll · " +
-              when(p.last)) +
+              when(p.last) +
+              (p.skipped
+                ? '<br /><span class="muted">' +
+                  p.skipped +
+                  " completed outside the mapped downloads path</span>"
+                : "")) +
           "</dd>"
         );
       })

@@ -141,6 +141,7 @@ class InterfaceTests(unittest.TestCase):
     def test_queue_redaction_and_preview_visibility(self):
         self.request("/api/settings", {"revision": 0, "changes": self.app})
         job = {
+            "id": "sonarr-demo",
             "status": "review",
             "label": "Example",
             "reason": "multiple cuts",
@@ -149,10 +150,46 @@ class InterfaceTests(unittest.TestCase):
             "items": [{"name": "Film", "playlist": "/downloads/sample", "target": 5}],
         }
         (self.state / "sonarr.preview.json").write_text(json.dumps([job]))
-        (self.state / "radarr-demo.json").write_text(json.dumps(dict(job, status="complete")))
+        (self.state / "radarr-demo.json").write_text(
+            json.dumps(dict(job, id="radarr-demo", status="complete"))
+        )
         rows = self.request("/api/state")["jobs"]
         self.assertEqual(len(rows), 2)
         self.assertNotIn("private-id", json.dumps(rows))
         self.assertNotIn("target", json.dumps(rows))
         with patch.dict(os.environ, {"DRY_RUN": "false"}):
+            self.assertEqual(len(self.request("/api/state")["jobs"]), 1)
+
+    def test_review_actions_leave_requests_for_the_worker(self):
+        self.request("/api/settings", {"revision": 0, "changes": self.app})
+        self.wake.clear()
+        raw = {"name": "Film", "playlist": "/downloads/sample", "target": 5}
+        plan = {"id": "sonarr-a", "status": "planned", "label": "Example", "items": [raw]}
+        held = {"id": "sonarr-b", "status": "review", "label": "Held", "items": []}
+        (self.state / "sonarr.preview.json").write_text(json.dumps([plan]))
+        (self.state / "sonarr-b.json").write_text(json.dumps(held))
+        shown = [{"name": "Film", "playlist": "/downloads/sample"}]
+        approve = {"id": "sonarr-a", "action": "approve", "items": shown}
+        for bad in (
+            [],
+            {**approve, "id": "../private/settings"},
+            {**approve, "id": ["sonarr-a"]},
+            {**approve, "id": "sonarr-b"},
+            {**approve, "action": "retry"},
+            {**approve, "action": ["approve"]},
+            {**approve, "items": [{"name": "Film", "playlist": "/downloads/older"}]},
+        ):
+            self.request("/api/jobs", bad, expected=400)
+        self.assertFalse((self.state / "requests").exists())
+        self.request("/api/jobs", approve, headers={}, expected=401)
+        self.assertIn("Dry Run is off", self.request("/api/jobs", approve)["message"])
+        self.request("/api/jobs", {"id": "sonarr-b", "action": "retry", "items": []})
+        self.assertTrue(self.wake.is_set())
+        saved = json.loads((self.state / "requests/sonarr-a.json").read_text())
+        self.assertEqual(saved, {"action": "approve", "items": [raw]})
+        rows = {j["id"]: j["request"] for j in self.request("/api/state")["jobs"]}
+        self.assertEqual(rows, {"sonarr-a": "approve", "sonarr-b": "retry"})
+        with patch.dict(os.environ, {"DRY_RUN": "false"}):
+            self.assertEqual(len(self.request("/api/state")["jobs"]), 2)
+            (self.state / "requests/sonarr-a.json").unlink()
             self.assertEqual(len(self.request("/api/state")["jobs"]), 1)

@@ -62,6 +62,35 @@ class MediaTests(unittest.TestCase):
                 media.convert(self.pl, self.out, self.info, Mock())
             self.assertFalse(self.out.exists())
 
+    def fake_mkvmerge(self, code):
+        """Run a real process that writes its file and messages before exiting."""
+        kind = "Warning" if code == 1 else "Error"
+        script = f'echo data > "$1"; echo "{kind}: sample"; exit {code}'
+        popen = subprocess.Popen
+
+        def start(args, **options):
+            return popen(["sh", "-c", script, "sh", args[3]], **options)
+
+        with (
+            patch.object(media.subprocess, "Popen", start),
+            patch.object(media, "validate", side_effect=self.invalid),
+        ):
+            return media.convert(self.pl, self.out, self.info, Mock())
+
+    invalid = None
+
+    def test_warnings_do_not_reject_a_valid_file(self):
+        self.assertEqual(self.fake_mkvmerge(1), ["Warning: sample"])
+        self.assertEqual(self.out.read_text(), "data\n")
+
+    def test_failures_explain_themselves_and_leave_nothing_behind(self):
+        with self.assertRaisesRegex(Review, "exit 2 Error: sample"):
+            self.fake_mkvmerge(2)
+        self.invalid = Review("runtime mismatch")
+        with self.assertRaisesRegex(Review, "runtime"):
+            self.fake_mkvmerge(0)
+        self.assertFalse(list(self.root.glob("output*")))
+
     def test_reject_unexpected_stage(self):
         self.out.write_bytes(b"preserve")
         with self.assertRaises(Review):
@@ -144,6 +173,7 @@ class MediaTests(unittest.TestCase):
         _, info, height = media.inspect(self.pl, Mock())
         self.assertEqual(height, 1080)
         self.assertEqual(sum(c["num_entries"] for c in info["chapters"]), 2)
-        tags = media.convert(self.pl, self.out, info, Mock())
-        self.assertEqual(len(tags), 2)
+        self.assertEqual(media.convert(self.pl, self.out, info, Mock()), [])
+        audio = [t for t in media.identify(self.out, Mock())["tracks"] if t["type"] == "audio"]
+        self.assertEqual(len(audio), 2)
         self.assertGreater(self.out.stat().st_size, 0)

@@ -164,6 +164,12 @@ class Arr:
             return film.get("movieFile") or self.api("moviefile", movieId=item["target"])[0]
         return None
 
+    def importing(self):
+        return any(
+            c["name"] == "ManualImport" and c["status"] in ("queued", "started")
+            for c in self.api("command")
+        )
+
     def payload(self, item, token, path, height, languages):
         label = f"Bluray-{height}p Remux" if self.tv else f"Remux-{height}p"
         quality = next(

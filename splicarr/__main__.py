@@ -19,6 +19,8 @@ def show(job):
     for item in job.get("items", []):
         state = item.get("done") or ("check import" if item.get("submitting") else "pending")
         print(" ", state, json.dumps(item["name"]), "<-", json.dumps(item["playlist"]))
+        for warning in item.get("warnings", []):
+            print("   ", json.dumps(warning))
         if item.get("output"):
             print(
                 "    staged path",
@@ -33,6 +35,8 @@ def status(state, review_only):
         ok = state / (name + ".ok")
         if ok.exists():
             print(name, "last poll", time.ctime(ok.stat().st_mtime))
+            if int(ok.read_text() or 0):
+                print(name, "skipped outside the mapped downloads path:", ok.read_text())
         preview = state / (name + ".preview.json")
         if preview.exists():
             print(name, "dry run as of", time.ctime(preview.stat().st_mtime))
@@ -87,7 +91,7 @@ def main():
                 try:
                     app = Arr(endpoint)
                     report = poll(app, cfg, beat.touch)
-                    (state / (app.app + ".ok")).touch()
+                    (state / (app.app + ".ok")).write_text(str(app.skipped))
                     errors.pop(app.app, None)
                     if report is not None and args.command == "once":
                         for job in report:

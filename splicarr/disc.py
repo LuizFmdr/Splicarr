@@ -10,6 +10,10 @@ class Review(Exception):
     """Do not attempt automatic import."""
 
 
+class Later(Exception):
+    """Nothing is wrong with the release. Try again at the next poll."""
+
+
 def require(ok, reason):
     if not ok:
         raise Review(reason)
@@ -18,6 +22,7 @@ def require(ok, reason):
 def discover(root):
     """Bound traversal and never follow links supplied by a download."""
     result = []
+    problem = ""
 
     def unreadable(error):
         raise Review("unreadable download directory") from error
@@ -30,11 +35,16 @@ def discover(root):
             require((d / "index.bdmv").is_file(), "missing disc index")
             result.append(d)
         for name in dirs + files:
-            require(not (d / name).is_symlink(), "symlink inside download")
+            if (d / name).is_symlink():
+                require(name.upper() != "BDMV", "symlink inside download")
+                problem = "symlink inside download"
             require(name.upper() not in ("AACS", "BDSVM"), "protected disc layout")
             require(not name.lower().endswith(".iso"), "ISO requires review")
         for name in files:
-            require((d / name).is_file(), "special file inside download")
+            if not (d / name).is_file():
+                problem = problem or "special file inside download"
+    # Ordinary downloads may hold links. Only a disc has to be free of them.
+    require(not (result and problem), problem)
     return sorted(result)
 
 
