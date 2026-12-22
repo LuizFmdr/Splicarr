@@ -128,6 +128,7 @@ def jobs(cfg):
                     "reason": job.get("reason")
                     or ("Retrying after an error" if job.get("errors") else ""),
                     "items": [shown(i) for i in job.get("items", [])],
+                    "replaces": job["raw"]["file"]["path"] if "raw" in job else None,
                     "choices": choices
                     and {
                         "names": [t["name"] for t in choices["targets"]],
@@ -334,8 +335,9 @@ def decide(cfg, body):
                 and job["request"] in (None, "choose")
                 and job["requestId"] == body.get("requestId")
             )
-        wanted = {"approve": (True, "planned"), "retry": (False, "review")}.get(str(action))
-        return (job["preview"], job["status"]) == wanted
+        if action == "approve":
+            return job["status"] == "planned"
+        return action == "retry" and job["status"] == "review" and not job["preview"]
 
     job = next(
         (
