@@ -289,6 +289,10 @@ def record(app, token, rows):
 
 def revision(record):
     """Detect changes to hidden queue IDs and cuts as well as visible fields."""
+    if record.get("choices"):
+        # A new suggestion for the same options must not invalidate a decision.
+        offered = {k: v for k, v in record["choices"].items() if k not in ("suggested", "mismatch")}
+        record = {**record, "choices": offered}
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
 
 

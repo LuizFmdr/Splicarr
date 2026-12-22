@@ -74,6 +74,8 @@ def jobs(cfg):
                     pending.pop(key)
                 choices = job.get("choices") if job["status"] == "review" else None
                 picks = request.get("items") or job.get("picks") or []
+                # Saved picks replace the whole suggestion, so titles left empty stay empty.
+                hints = choices if choices and not picks else {}
                 yield {
                     "id": job["id"],
                     "revision": version,
@@ -91,6 +93,8 @@ def jobs(cfg):
                         "names": [t["name"] for t in choices["targets"]],
                         "playlists": choices["playlists"],
                         "picks": {i["name"]: i["playlist"] for i in picks},
+                        "suggested": hints.get("suggested", {}),
+                        "mismatch": hints.get("mismatch", []),
                     },
                 }
 

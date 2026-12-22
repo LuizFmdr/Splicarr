@@ -103,26 +103,31 @@ def titles(disc):
     return result
 
 
+def readable(disc):
+    """Map every distinct cut to its playlist. Skip those automatic matching cannot read."""
+    found = {}
+    for path in sorted((disc / "PLAYLIST").glob("*.mpls")):
+        try:
+            items = parse(path)
+        except Review:
+            continue
+        if length(items) > 60:
+            found.setdefault(items, path)
+    return found
+
+
 def choices(targets, discs, runtime=None):
-    """List every distinct cut. Skip playlists that automatic matching cannot read."""
-    found = []
-    for disc in discs:
-        seen = set()
-        for path in sorted((disc / "PLAYLIST").glob("*.mpls")):
-            try:
-                items = parse(path)
-            except Review:
-                continue
-            if length(items) > 60 and items not in seen:
-                seen.add(items)
-                found.append(
-                    {
-                        "playlist": str(path),
-                        "seconds": round(length(items)),
-                        "clips": len(items),
-                        "cut": cut_id(items),
-                    }
-                )
+    """List every distinct cut the user can pick."""
+    found = [
+        {
+            "playlist": str(path),
+            "seconds": round(length(items)),
+            "clips": len(items),
+            "cut": cut_id(items),
+        }
+        for disc in discs
+        for items, path in readable(disc).items()
+    ]
     if runtime:
         found.sort(key=lambda cut: abs(cut["seconds"] - runtime * 60))
     return {"targets": targets, "playlists": found} if targets and found else None
@@ -139,19 +144,21 @@ def movie(disc, runtime):
     return matches[0][1]
 
 
-def episodes(disc, runtime):
-    require(runtime and runtime >= 4, "no reliable Sonarr runtime")
-    entries = titles(disc)
+def plausible(items, runtime):
+    return 0.70 * runtime * 60 <= length(items) <= 1.30 * runtime * 60
 
-    def plausible(item):
-        return 0.70 * runtime * 60 <= length((item,)) <= 1.30 * runtime * 60
+
+def episodes(disc, runtime, entries=None):
+    require(runtime and runtime >= 4, "no reliable Sonarr runtime")
+    if entries is None:
+        entries = titles(disc)
 
     # Ignore short logos and menus. Require a unique play-all sequence whose
     # individual full-length cuts are each also available as their own playlist.
     sequences = set()
     for cuts in entries:
         main = tuple(c for c in cuts if length((c,)) > 60)
-        if len(main) >= 2 and all(plausible(c) and (c,) in entries for c in main):
+        if len(main) >= 2 and all(plausible((c,), runtime) and (c,) in entries for c in main):
             sequences.add(main)
     require(len(sequences) == 1, f"{disc.parent.name}: ambiguous or missing play-all")
     seq = sequences.pop()
@@ -181,17 +188,21 @@ def numbering(discs, season_hint, root):
     return groups
 
 
+def full_season(catalog, season):
+    expected = sorted(
+        (e for e in catalog if e["seasonNumber"] == season), key=lambda e: e["episodeNumber"]
+    )
+    require(
+        expected and [e["episodeNumber"] for e in expected] == list(range(1, len(expected) + 1)),
+        "incomplete season metadata",
+    )
+    return expected
+
+
 def season_map(discs, catalog, hint, runtime, root):
     mapping = {}
     for season, group in numbering(discs, hint, root).items():
-        expected = sorted(
-            (e for e in catalog if e["seasonNumber"] == season), key=lambda e: e["episodeNumber"]
-        )
-        require(
-            expected
-            and [e["episodeNumber"] for e in expected] == list(range(1, len(expected) + 1)),
-            "incomplete season metadata",
-        )
+        expected = full_season(catalog, season)
         ordered = []
         for num in sorted(group):
             require(len(ordered) < len(expected), "extra disc after complete season")
@@ -203,6 +214,38 @@ def season_map(discs, catalog, hint, runtime, root):
         for e, path in zip(expected, ordered, strict=True):
             mapping[e["id"]] = path
     return mapping
+
+
+def candidates(disc, runtime):
+    """List likely episodes in play-all order, or else in playlist order."""
+    entries = readable(disc)
+    try:
+        return episodes(disc, runtime, entries)
+    except Review:
+        # A play-all holds at least two plausible episodes, so it is always too long here.
+        return [path for items, path in entries.items() if plausible(items, runtime)]
+
+
+def suggest(targets, discs, catalog, hint, runtime, root):
+    """Pre-fill the picker in disc order. Only the user can turn this into a plan."""
+    guesses = {}
+    mismatch = []
+    try:
+        require(runtime and runtime >= 4, "no reliable Sonarr runtime")
+        for season, group in numbering(discs, hint, root).items():
+            # Targets omit episodes that have files. Aligning with them would shift the rest.
+            expected = full_season(catalog, season)
+            ordered = [path for num in sorted(group) for path in candidates(group[num], runtime)]
+            if len(ordered) != len(expected):
+                mismatch.append(
+                    f"season {season}: {len(ordered)} likely playlists for {len(expected)} episodes"
+                )
+            for e, path in zip(expected, ordered, strict=False):
+                guesses[e["id"]] = str(path)
+    except Review:
+        return {}
+    suggested = {t["name"]: guesses[t["episode"]] for t in targets if t["episode"] in guesses}
+    return {"suggested": suggested, "mismatch": mismatch} if suggested else {}
 
 
 def check_source(playlist, cuts=None):

@@ -5,7 +5,7 @@ import re
 import urllib.parse
 import urllib.request
 
-from .disc import Review, StaleSelection, choices, movie, require, season_map
+from .disc import Review, StaleSelection, choices, movie, require, season_map, suggest
 
 
 def safe(text):
@@ -98,9 +98,10 @@ class Arr:
         seasons = {e.get("seasonNumber") for e in entries} - {None}
         require(0 not in seasons, "specials require review")
 
+        labelled = re.search(r"(?i)S[0-9]+E[0-9]+", entries[0]["title"])
+
         def targets():
             ids = {e.get("episodeId") for e in entries}
-            labelled = re.search(r"(?i)S[0-9]+E[0-9]+", entries[0]["title"])
             for e in catalog:
                 if e["id"] in ids or (not labelled and e["seasonNumber"] in seasons):
                     yield e
@@ -116,6 +117,11 @@ class Arr:
         except Review as error:
             wanted = [self.item(target, series, e) for e in targets() if not e["hasFile"]]
             error.choices = choices(wanted, discs)
+            if error.choices and not labelled:
+                hint = next(iter(seasons)) if len(seasons) == 1 else None
+                error.choices.update(
+                    suggest(wanted, discs, catalog, hint, series.get("runtime"), root)
+                )
             raise
         return [
             {**self.item(target, series, e), "playlist": str(playlists[e["id"]])}
