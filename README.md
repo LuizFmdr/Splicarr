@@ -1,0 +1,123 @@
+<img src="icon.svg" alt="Splicarr filmstrip logo" width="88">
+
+# Splicarr
+
+**From Blu-ray playlists to library-ready MKVs.**
+
+Splicarr (pronounced “splicer”) watches Sonarr and Radarr for completed downloads containing unencrypted Blu-ray folders. It follows the disc playlist, copies the streams into Matroska with MKVToolNix, checks the result and requests a copy import through the matching app.
+
+**Early development. Dry run is on by default.** Build from source for local testing. There is no published container image or Unraid Community Applications listing yet. The [Unraid template](templates/splicarr.xml) references a planned beta image.
+
+```sh
+git clone https://github.com/LuizFmdr/Splicarr.git
+cd Splicarr
+```
+
+## What qualifies
+
+- Use only material you are entitled to process. Supply an intact `BDMV` tree with `index.bdmv`, `PLAYLIST`, `CLIPINF` and `STREAM`. The worker checks referenced clip sizes against their metadata. ISO images, recognized protection layouts, multi-angle playlists and symlinks go to review. There is no decryption.
+- The queue needs a download ID, a completed status with zero bytes left, a mapped output path and one library match. Splicarr has no download-client credentials. Files outside eligible queues are never picked up. Ordinary video downloads are ignored.
+- A movie needs one disc and one distinct cut within three minutes or 4% of the listed runtime, whichever is greater. Playlists with identical clip IDs and exact in/out times count once. A single TV episode also needs an explicit SxxExx label matching the queue.
+- A season needs contiguous episode metadata, ordered discs (for example `Show S02 D01`, `Show S02 D02`) and one unambiguous play-all sequence per disc. Each episode must also exist as a separate single-clip playlist. Counts must agree. Extra discs, specials and daily series require review. **Disc order can differ from Sonarr order even with a perfect count.** Check the plan against the edition before enabling live mode.
+- Live processing accepts one 1080p or 2160p video stream with audio. It checks track types, language tags, channel counts, chapter count and duration (under two seconds of deviation). A paired AC-3 compatibility stream embedded with TrueHD is omitted. Metadata checks cannot establish episode identity, playback integrity or subtitle timing.
+
+## First run with the web interface
+
+For a new installation, start in dry run and connect the apps from the browser. The optional interface is a private, single-administrator development service. It uses [Python’s built-in HTTP server](https://docs.python.org/3/library/http.server.html) and [HTTP Basic authentication](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Authentication). Keep it on loopback or behind a trusted HTTPS reverse proxy. Do not expose the HTTP port to the internet or send passwords over an untrusted network.
+
+Create separate, private directories outside this checkout for keys, state and staging. Create a plain file named `web` in the keys directory containing a unique, randomly generated password of at least 12 printable ASCII characters. Give the container user read access to that file and downloads and write access to state and staging. Adapt these paths and the user to your system.
+
+```sh
+docker build -t splicarr:local .
+docker run -d --name splicarr \
+  --user 1000:1000 --read-only --tmpfs /tmp --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  -p 127.0.0.1:8790:8790 -e WEB_PORT=8790 \
+  -v /srv/downloads:/downloads:ro \
+  -v /srv/splicarr/keys:/keys:ro \
+  -v /srv/splicarr/state:/state:rw \
+  -v /srv/media/staging:/stage:rw splicarr:local
+```
+
+1. Open [Splicarr](http://127.0.0.1:8790/) locally. Sign in as `admin` with the password from the file. Restart after changing that file.
+2. In **Settings → Connect**, choose Sonarr or Radarr. Enter the base URL, API key and both path mappings. **Test** checks the app identity and credentials using its status endpoint. **Save** applies changes at the next poll. Use **Show Advanced** to restrict client names.
+3. Visit **Activity → Queue** to filter and inspect releases. Select a title to see the playlist mapping. **Review** lists held jobs. **History** shows completed live jobs. **System → Status** reports worker health, staging space and poll results.
+4. In **Settings → General**, review the reserve and advanced polling options. After checking the plans, clear **Dry Run**, click **Save Changes** and confirm to enable live processing. A settings change does not interrupt work already running.
+
+The web UI saves configuration, including API keys in plain text, in `/state/private/settings.json`. Protect state and backups. The browser receives no saved keys. Changing an app URL requires re-entering its key. Explicit environment variables override saved values and lock the corresponding controls. For connections configured by environment, provide the key files described below. Removing a connection leaves job records in place.
+
+## Command-line dry run
+
+Build locally with Docker. Prepare separate private directories for state, keys and staging outside the source tree. Give the worker read access to the downloads and keys, and write access to staging and state. Use the same UID/GID as the importing apps where practical. The image defaults to 1000:1000.
+
+Put the raw Sonarr API key in a file named `sonarr` under the key directory. Only the worker needs to read this file. To use Radarr, supply `radarr` and configure the corresponding variables. Enable either app or both. Use a reachable trusted base URL, including any reverse proxy prefix, without `/api/v3`. HTTPS is preferable. Redirects are refused.
+
+Adapt the example paths and URL. Here the queue reports `/incoming/Example`, the worker reads `/downloads/Example` and Sonarr sees the staging mount at `/media/staging`.
+
+```sh
+docker build -t splicarr:local .
+docker run --rm --name splicarr-check \
+  --user 1000:1000 --read-only --tmpfs /tmp --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  -v /srv/downloads:/downloads:ro \
+  -v /srv/splicarr/keys:/keys:ro \
+  -v /srv/splicarr/state:/state:rw \
+  -v /srv/media/staging:/stage:rw \
+  -e SONARR_URL=https://sonarr.example.org \
+  -e SONARR_DOWNLOADS=/incoming -e SONARR_STAGE=/media/staging \
+  -e DRY_RUN=true splicarr:local once
+```
+
+The preview uses GET requests and reads playlist and clip metadata. It writes a local report, lock and heartbeat under `/state`. It never creates MKVs, sends import commands or advances live job state. Check the report for path and order mistakes. Preview does not test codec compatibility, scratch space, write permissions or import access.
+
+For continuous monitoring, replace `--rm --name splicarr-check` with `-d --name splicarr` and omit `once`. No port, web UI, Docker socket or privileged mode is needed.
+
+## Configuration
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `WEB_PORT` | 0 | A positive port enables the UI in serve mode. The Unraid draft uses 8790. |
+| `WEB_BIND` | `127.0.0.1` locally, `0.0.0.0` in Docker | Listen address inside the process namespace. Limit host exposure separately. |
+| `WEB_PASSWORD_FILE` | `/keys/web` | Required when the web interface is enabled. |
+| `SONARR_URL`, `RADARR_URL` | empty | A blank URL disables that app. Headless mode requires at least one configured app. |
+| `SONARR_KEY_FILE`, `RADARR_KEY_FILE` | `/keys/sonarr`, `/keys/radarr` | Read-only API key files. Restart after rotation. |
+| `DOWNLOADS`, `STAGE`, `STATE` | `/downloads`, `/stage`, `/state` | Absolute, separate existing directories inside the worker. Use a private local filesystem with locking and atomic rename for state. |
+| `SONARR_DOWNLOADS`, `RADARR_DOWNLOADS` | value of `DOWNLOADS` | Prefix of the queue's output paths. Each maps to the same worker download root. |
+| `SONARR_STAGE`, `RADARR_STAGE` | value of `STAGE` | Where each importing app sees the worker's staging directory. |
+| `SONARR_CLIENTS`, `RADARR_CLIENTS` | all | Optional comma-separated exact names from the queue's downloadClient field. |
+| `DRY_RUN` | `true` | Only `false` enables remux and import. |
+| `POLL_SECONDS` | 90 | Time between polls, at least 10 seconds. One worker processes jobs serially. |
+| `GRACE_SECONDS` | 120 | Live delay after first seeing completion, giving native import a chance. |
+| `RESERVE_GIB` | 20 | Extra free space required beyond 115% of the selected clips' total size. |
+
+Use POSIX paths. Keep the actual directories separate on the host as well as in the container. Keep completed media stable during inspection. Mount only the necessary download tree. Never share writable job state with another service. API keys grant broad access even during dry run.
+
+## Live operation and review
+
+For environment-managed setups, recreate the worker with the same persistent mounts and `DRY_RUN=false` only after checking dry runs. **The first live poll per app excludes all already completed downloads.** A preview cannot be promoted into an import. Existing files are protected. Changing the app URL for an existing live ledger stops that app's poll. Preserve the ledger across restarts.
+
+```sh
+docker exec splicarr python3 -m splicarr status
+docker exec splicarr python3 -m splicarr review
+docker exec splicarr python3 -m splicarr health
+docker logs --tail 50 splicarr
+```
+
+- `status` separates the last dry-run snapshot from live jobs. `review` filters both to held jobs and shows reasons, playlist paths and any recorded output or command. Dry-run snapshots refresh each successful preview. Live holds persist. Health checks worker liveness only. Check last successful polls for app connectivity.
+- Review the job ID, source and selected order. Inspect the matching app's command history and library before manually importing or cleaning up a held file. If the outcome is uncertain, leave staging intact. Resolve live holds manually in the importing app. There is no automatic resubmission or force-overwrite switch.
+- A submission intent is saved before sending ManualImport. After an interruption the worker checks known commands and the target record. An unknown command, unsuccessful import or mismatched file goes to review. Staging cleanup requires a completed command and a matching MKV size in the expected library record. A crash can leave a staging file behind. Never reset the ledger to retry an import.
+- The source stays mounted read-only. Independent app and download-client cleanup policies still apply. Copy mode can use hardlinks when enabled in the importing app and staging and library share a filesystem, compatible permissions and a common mount in that app. Otherwise allow space for a second copy. The source files always occupy separate space. Retained review files also consume space. On pooled storage check free space on the actual target disk.
+
+Stop the worker to pause. Keep state and staging together for recovery. Treat reports, state, paths, raw logs and download identifiers as private. Share only redacted diagnostics.
+
+## Development
+
+Run `python3 -B -m unittest -v` on Linux or macOS with Python 3.11 or newer. The media integration test skips when tools are missing. Run `sh test-container.sh` to build locally and run the full suite with no external network at test time. Tests generate their own playlists, clips and queue data. The real remux test uses a generated 1080p stream. Import tests simulate the v3 APIs.
+
+See the [release checklist](RELEASE.md) for integration tests, image distribution and Unraid submission steps. Please [report issues](https://github.com/LuizFmdr/Splicarr/issues) with redacted diagnostics and reproducible steps.
+
+## License
+
+Copyright © 2026 LuizFmdr and Splicarr contributors.
+
+Splicarr is licensed under the [GNU General Public License, version 3](LICENSE). It comes without warranty. External tools, including MKVToolNix and FFmpeg, retain their respective licenses.

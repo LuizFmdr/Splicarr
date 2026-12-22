@@ -1,0 +1,633 @@
+"use strict";
+const $ = (s) => document.querySelector(s);
+const paths = {
+  menu: "M3 6h18M3 12h18M3 18h18",
+  activity: "M2 12h5l3-9 4 18 3-9h5",
+  settings: "M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10M7 4h4v4H7zM13 10h4v4h-4zM7 16h4v4H7z",
+  system: "M3 4h18v7H3zM3 14h18v6H3zM6 7h1M6 17h1",
+  search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6",
+  refresh: "M20 5v5h-5M4 19v-5h5M20 10a8 8 0 0 0-15-2M4 14a8 8 0 0 0 15 2",
+  check: "M4 12l5 5L20 6",
+  save: "M4 3h12l4 4v14H4zM8 3v6h8V3M8 21v-7h8v7",
+  close: "M6 6l12 12M6 18 18 6",
+  eye: "M2 12Q12-3 22 12 12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+  live: "M6 3l14 9-14 9Z",
+  queue: "M3 5h18v14H3zM3 13h5l2 3h4l2-3h5",
+  review: "M12 3 2 20h20ZM12 9v4M12 17v.1",
+  sonarr: "M3 5h18v13H3zM8 21h8",
+  radarr: "M3 3h18v18H3zM7 3v18M17 3v18M3 9h4M17 9h4M3 15h4M17 15h4",
+  plus: "M12 4v16M4 12h16",
+  edit: "M4 16 16 4l4 4L8 20l-5 1zM14 6l4 4",
+  filter: "M3 4h18l-7 8v6l-4 2v-8z",
+  clock: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2",
+  next: "M9 6l6 6-6 6",
+  connect: "M7 4v5m10-5v5M4 9h16v2a8 8 0 0 1-16 0ZM12 19v3",
+};
+const icon = (n) => '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + paths[n] + '"/></svg>';
+const esc = (v) =>
+  String(v ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+const cap = (s) => s[0].toUpperCase() + s.slice(1);
+const when = (t) =>
+  t
+    ? new Date(t * 1000).toLocaleString(undefined, {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : "Never";
+const apps = ["sonarr", "radarr"];
+const sections = {
+  activity: ["queue", "review", "history"],
+  settings: ["connect", "general"],
+  system: ["status"],
+};
+const modal = $("dialog"),
+  tools = $("#tools"),
+  content = $("#content"),
+  search = $("#search input");
+let data,
+  page,
+  group,
+  dirty = false,
+  advanced = false,
+  filter = "",
+  order = "updated",
+  reverse = true,
+  toastTimer,
+  loading = false;
+const dry = () => data.values.DRY_RUN.toLowerCase() === "true";
+const locked = (k) => data.locked.includes(k);
+const route = () => location.hash.slice(1) || "activity/queue";
+function message(text, error = false) {
+  const el = $("#message");
+  el.textContent = text;
+  el.hidden = false;
+  el.className = error ? "error" : "";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (el.hidden = true), 5000);
+}
+async function api(path, body) {
+  const res = await fetch(
+    "/api/" + path,
+    body
+      ? {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Splicarr": "1" },
+          body: JSON.stringify(body),
+        }
+      : {},
+  );
+  const result = await res.json();
+  if (!res.ok) throw Error(result.error || "Request failed");
+  return result;
+}
+function toggleNav(open) {
+  $("#nav").classList.toggle("open", open);
+  $("#menu").setAttribute("aria-expanded", String(open));
+}
+$("#menu").innerHTML = icon("menu");
+$("#menu").onclick = () => toggleNav(!$("#nav").classList.contains("open"));
+$("#search span").innerHTML = icon("search");
+$("#nav").onclick = () => toggleNav(false);
+$("main").addEventListener("click", () => toggleNav(false));
+function matching(view) {
+  return data.jobs.filter((j) =>
+    view === "history"
+      ? j.status === "complete"
+      : view === "review"
+        ? j.status === "review"
+        : j.status !== "complete",
+  );
+}
+function render() {
+  [group, page] = route().split("/");
+  if (!Object.hasOwn(sections, group) || !sections[group].includes(page)) {
+    group = "activity";
+    page = "queue";
+  }
+  document.title = cap(page) + " · Splicarr";
+  $("#nav").innerHTML = Object.entries(sections)
+    .map(
+      ([g, pages]) =>
+        '<div class="group"><a href="#' +
+        g +
+        "/" +
+        pages[0] +
+        '">' +
+        icon(g) +
+        cap(g) +
+        "</a>" +
+        pages
+          .map((p) => {
+            const count = g === "activity" && p !== "history" ? matching(p).length : 0;
+            return (
+              '<a class="child ' +
+              (page === p ? 'selected" aria-current="page' : "") +
+              '" href="#' +
+              g +
+              "/" +
+              p +
+              '">' +
+              cap(p) +
+              (count ? '<span class="count">' + count + "</span>" : "") +
+              "</a>"
+            );
+          })
+          .join("") +
+        "</div>",
+    )
+    .join("");
+  $("#mode").innerHTML = icon(dry() ? "eye" : "live") + (dry() ? "Dry Run" : "Live");
+  $("#system").innerHTML = icon("system");
+  $("#system").className = data.healthy ? "good" : "warn";
+  search.disabled = group !== "activity";
+  search.placeholder = search.disabled ? "" : "Search activity";
+  tools.innerHTML = "";
+  if (group === "activity") activity();
+  else if (group === "settings") settings();
+  else status();
+}
+function popup(title, body, actions = "") {
+  modal.innerHTML =
+    '<h2 id="dialog-title">' +
+    esc(title) +
+    '<button data-close aria-label="Close">' +
+    icon("close") +
+    '</button></h2><div class="dialogbody">' +
+    body +
+    "</div><footer>" +
+    actions +
+    "</footer>";
+  modal.querySelectorAll("[data-close]").forEach((el) => (el.onclick = () => modal.close()));
+  modal.showModal();
+}
+function detail(j) {
+  popup(
+    j.label,
+    '<div class="detail">' +
+      cap(j.app) +
+      " · " +
+      (j.preview ? "Dry run" : "Live") +
+      " · " +
+      cap(j.status) +
+      (j.reason ? '<p class="warn">' + esc(j.reason) + "</p>" : "") +
+      "</div>" +
+      j.items
+        .map(
+          (i) =>
+            '<div class="detail"><strong>' +
+            esc(i.name) +
+            "</strong><p>" +
+            esc(i.playlist) +
+            "</p>" +
+            (i.output ? "<p>Staged path · " + esc(i.output) + "</p>" : "") +
+            "<small>" +
+            esc(i.done || (i.submitting ? "Check import" : "Pending")) +
+            (i.command ? " · Command " + esc(i.command) : "") +
+            "</small></div>",
+        )
+        .join("") +
+      (j.status === "review"
+        ? "<p>Check the source and the importing app’s history before taking manual action. Held jobs stay on hold.</p>"
+        : ""),
+    '<button class="btn push" data-close>Close</button>',
+  );
+}
+const badges = {
+  review: ["review", "warn", "Review"],
+  planned: ["eye", "", "Planned"],
+  active: ["activity", "red", "Active"],
+  waiting: ["clock", "", "Waiting"],
+  complete: ["check", "good", "Complete"],
+};
+function rows() {
+  let q = search.value.trim().toLowerCase();
+  let list = matching(page).filter(
+    (j) =>
+      (!filter || j.app === filter) &&
+      [j.label, j.reason, ...j.items.map((i) => i.name)].join(" ").toLowerCase().includes(q),
+  );
+  list.sort(
+    (a, b) =>
+      (reverse ? -1 : 1) *
+      (order === "updated" ? a.updated - b.updated : String(a[order]).localeCompare(b[order])),
+  );
+  const heading =
+    "<h1>" +
+    cap(page) +
+    " <small>" +
+    list.length +
+    (list.length === 1 ? " release" : " releases") +
+    "</small></h1>";
+  const setup = !Object.keys(data.polls).length;
+  if (!list.length) {
+    const text = setup
+      ? "Connect Sonarr or Radarr to start checking completed downloads."
+      : q || filter
+        ? "Try a different search or app filter."
+        : page === "review"
+          ? "Ambiguous matches and import issues will appear here."
+          : page === "history"
+            ? "Completed live jobs will appear here."
+            : "Waiting for completed Blu-ray folders in your connected apps.";
+    content.innerHTML =
+      heading +
+      '<div class="empty">' +
+      icon("queue") +
+      "<h3>" +
+      (setup ? "Set up Splicarr" : q || filter ? "No matching releases" : "Nothing here yet") +
+      "</h3><p>" +
+      text +
+      "</p>" +
+      (setup
+        ? '<a class="btn primary" href="#settings/connect">' + icon("plus") + " Add Connection</a>"
+        : "") +
+      "</div>";
+    return;
+  }
+  const head = (field, name, cls = "") =>
+    '<th class="' +
+    cls +
+    '"><button data-order="' +
+    field +
+    '">' +
+    name +
+    (order === field ? (reverse ? " ↓" : " ↑") : "") +
+    "</button></th>";
+  content.innerHTML =
+    heading +
+    '<div class="tablewrap"><table><thead><tr>' +
+    head("label", "Release") +
+    head("app", "App") +
+    '<th class="optional">Titles</th>' +
+    head("status", "Status") +
+    head("updated", "Updated", "time") +
+    "<th></th></tr></thead><tbody>" +
+    list
+      .map((j, n) => {
+        const [ico, color, label] = badges[j.status] || ["clock", "", j.status];
+        const hint = j.reason || j.items[0]?.name || "";
+        return (
+          '<tr><td class="title"><button data-job="' +
+          n +
+          '">' +
+          esc(j.label) +
+          "</button><small>" +
+          esc(hint) +
+          '</small></td><td><span class="app" title="' +
+          cap(j.app) +
+          '">' +
+          icon(j.app) +
+          "<span>" +
+          cap(j.app) +
+          '</span></span></td><td class="optional">' +
+          (j.items.length || "—") +
+          '</td><td><span class="badge ' +
+          color +
+          '">' +
+          icon(ico) +
+          esc(label) +
+          "</span>" +
+          (j.preview && j.status !== "planned" ? "<small>Preview</small>" : "") +
+          '</td><td class="time muted">' +
+          when(j.updated) +
+          '</td><td><button data-job="' +
+          n +
+          '" aria-label="View release details">' +
+          icon("next") +
+          "</button></td></tr>"
+        );
+      })
+      .join("") +
+    "</tbody></table></div>";
+  content
+    .querySelectorAll("[data-job]")
+    .forEach((el) => (el.onclick = () => detail(list[Number(el.dataset.job)])));
+  content.querySelectorAll("[data-order]").forEach(
+    (el) =>
+      (el.onclick = () => {
+        reverse = order === el.dataset.order ? !reverse : false;
+        order = el.dataset.order;
+        rows();
+      }),
+  );
+}
+function refreshTools() {
+  tools.innerHTML = '<button id="refresh">' + icon("refresh") + "Refresh</button>";
+  $("#refresh").onclick = () => load(true);
+}
+function activity() {
+  refreshTools();
+  tools.insertAdjacentHTML(
+    "beforeend",
+    '<label class="push">' +
+      icon("filter") +
+      '<select aria-label="Filter by app"><option value="">All Apps</option><option value="sonarr">Sonarr</option><option value="radarr">Radarr</option></select></label>',
+  );
+  const select = $("#tools select");
+  select.value = filter;
+  select.onchange = () => {
+    filter = select.value;
+    rows();
+  };
+  rows();
+}
+search.oninput = rows;
+function field(key, name, hint, type = "text", extra = "") {
+  const v = data.values[key] || "",
+    disabled = locked(key);
+  const attr =
+    type === "checkbox" ? (v.toLowerCase() === "true" ? "checked" : "") : 'value="' + esc(v) + '"';
+  return (
+    '<label class="field"><span>' +
+    name +
+    '</span><input name="' +
+    key +
+    '" type="' +
+    type +
+    '" ' +
+    attr +
+    " " +
+    extra +
+    (disabled ? " disabled" : "") +
+    "><small>" +
+    (disabled ? "Set by environment. " : "") +
+    hint +
+    "</small></label>"
+  );
+}
+function changes(el) {
+  const obj = {};
+  for (const input of el.querySelectorAll("input[name]:enabled")) {
+    const value = input.type === "checkbox" ? String(input.checked) : input.value.trim();
+    if (value !== (data.values[input.name] ?? "")) obj[input.name] = value;
+  }
+  return obj;
+}
+async function commit(patch, button) {
+  const live = patch.DRY_RUN === "false" && dry();
+  if (
+    live &&
+    !confirm(
+      "Enable live remux and copy imports? The first live poll excludes already completed downloads. Work already in progress continues.",
+    )
+  )
+    return;
+  button.disabled = true;
+  try {
+    const r = await api("settings", { revision: data.revision, changes: patch, confirmLive: live });
+    dirty = false;
+    if (modal.open) modal.close();
+    await load();
+    message(r.message);
+  } catch (e) {
+    if (modal.open) $("#test-result").textContent = e.message;
+    else message(e.message, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+function connect(app) {
+  const a = app.toUpperCase(),
+    url = a + "_URL",
+    managed = locked(url),
+    configured = data.values[url];
+  const body =
+    field(
+      url,
+      "URL",
+      "Include the URL base if configured.",
+      "url",
+      'placeholder="http://' + app + ":" + (app === "sonarr" ? 8989 : 7878) + '" required',
+    ) +
+    (managed
+      ? "<p>API key supplied by the mounted key file.</p>"
+      : field(
+          a + "_KEY",
+          "API Key",
+          configured
+            ? "Leave blank to keep the saved key."
+            : "Find this in Settings → General → Security.",
+          "password",
+          'autocomplete="new-password" ' + (configured ? 'placeholder="••••••••••••"' : "required"),
+        )) +
+    field(a + "_DOWNLOADS", "Downloads", "Queue path that maps to the worker’s download mount.") +
+    field(a + "_STAGE", "Staging", "Path to shared staging inside " + cap(app) + ".") +
+    '<div id="advanced-app" ' +
+    (advanced ? "" : "hidden") +
+    ">" +
+    field(a + "_CLIENTS", "Clients", "Comma-separated client names. Blank allows all.") +
+    '</div><p id="test-result" role="status"></p>';
+  popup(
+    (configured ? "Edit " : "Add ") + cap(app),
+    body,
+    (configured && !managed ? '<button id="remove" class="btn danger">Remove</button>' : "") +
+      '<span class="push"></span><button class="btn" data-close>Cancel</button><button class="btn" id="test">Test</button><button class="btn primary" id="save">Save</button>',
+  );
+  const valid = () => [...modal.querySelectorAll("input")].every((i) => i.reportValidity());
+  $("#test").onclick = async (e) => {
+    if (!valid()) return;
+    const button = e.currentTarget,
+      out = $("#test-result");
+    button.disabled = true;
+    out.textContent = "Testing…";
+    try {
+      out.textContent = (
+        await api("test", { app, revision: data.revision, changes: changes(modal) })
+      ).message;
+    } catch (err) {
+      out.textContent = err.message;
+    } finally {
+      button.disabled = false;
+    }
+  };
+  $("#save").onclick = (e) => {
+    if (valid()) {
+      const patch = changes(modal);
+      if (Object.keys(patch).length) commit(patch, e.currentTarget);
+      else modal.close();
+    }
+  };
+  if ($("#remove"))
+    $("#remove").onclick = (e) => {
+      if (confirm("Remove this connection and its saved key? Job records are retained."))
+        commit({ [url]: "" }, e.currentTarget);
+    };
+}
+function settings() {
+  tools.innerHTML =
+    '<button id="advanced" aria-pressed="' +
+    advanced +
+    '">' +
+    icon("settings") +
+    (advanced ? "Hide" : "Show") +
+    " Advanced</button>";
+  $("#advanced").onclick = () => {
+    advanced = !advanced;
+    $("#advanced").setAttribute("aria-pressed", advanced);
+    $("#advanced").innerHTML = icon("settings") + (advanced ? "Hide" : "Show") + " Advanced";
+    if ($("#more")) $("#more").hidden = !advanced;
+  };
+  if (page === "connect") {
+    content.innerHTML =
+      '<h1>Connect</h1><p>Connect your apps to monitor their queues and import verified MKVs.</p><div class="cards">' +
+      apps
+        .map((app) => {
+          const url = data.values[app.toUpperCase() + "_URL"],
+            p = data.polls[app];
+          return (
+            '<button class="card" data-app="' +
+            app +
+            '"><strong>' +
+            icon(app) +
+            cap(app) +
+            icon(url ? "edit" : "plus") +
+            "</strong><small>" +
+            esc(url || "Add a connection") +
+            '</small><span class="badge ' +
+            (p?.error ? "warn" : p?.last ? "good" : "muted") +
+            '">' +
+            (p?.error
+              ? "Check connection"
+              : p?.last
+                ? "Last poll · " + when(p.last)
+                : url
+                  ? "Waiting for first poll"
+                  : "Not configured") +
+            "</span></button>"
+          );
+        })
+        .join("") +
+      "</div>";
+    content.querySelectorAll(".card").forEach((el) => (el.onclick = () => connect(el.dataset.app)));
+    return;
+  }
+  tools.insertAdjacentHTML(
+    "beforeend",
+    '<button id="save" disabled>' + icon("save") + "Save Changes</button>",
+  );
+  content.innerHTML =
+    "<h1>General</h1><form><fieldset><legend>Import</legend>" +
+    field(
+      "DRY_RUN",
+      "Dry Run",
+      "Preview matches without creating MKVs or importing. Changes apply after the current poll finishes.",
+      "checkbox",
+    ) +
+    field(
+      "RESERVE_GIB",
+      "Reserve (GiB)",
+      "Keep this much space free beyond the remux estimate.",
+      "number",
+      'required min="0"',
+    ) +
+    '</fieldset><fieldset id="more" ' +
+    (advanced ? "" : "hidden") +
+    "><legend>Queue</legend>" +
+    field(
+      "POLL_SECONDS",
+      "Poll Interval",
+      "Seconds between queue checks.",
+      "number",
+      'required min="10"',
+    ) +
+    field(
+      "GRACE_SECONDS",
+      "Grace Period",
+      "Seconds to wait for native import handling.",
+      "number",
+      'required min="0"',
+    ) +
+    "</fieldset></form>";
+  const form = $("form");
+  form.oninput = () => {
+    dirty = Object.keys(changes(form)).length > 0;
+    $("#save").disabled = !dirty;
+  };
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    $("#save").click();
+  };
+  $("#save").onclick = (e) => {
+    if (!form.checkValidity()) {
+      $("#more").hidden = false;
+      form.reportValidity();
+      return;
+    }
+    commit(changes(form), e.currentTarget);
+  };
+}
+function status() {
+  refreshTools();
+  content.innerHTML =
+    '<h1>Status</h1><fieldset><legend>Health</legend><dl><dt>Worker</dt><dd class="' +
+    (data.healthy ? "good" : "warn") +
+    '">' +
+    (data.healthy ? "Running" : "No recent heartbeat") +
+    "</dd><dt>Import Mode</dt><dd>" +
+    (dry() ? "Dry Run" : "Live") +
+    "</dd><dt>Free Staging Space</dt><dd>" +
+    (data.free / 1073741824).toFixed(1) +
+    " GiB</dd></dl><legend>Connections</legend><dl>" +
+    apps
+      .map((app) => {
+        const p = data.polls[app];
+        return (
+          "<dt>" +
+          cap(app) +
+          "</dt><dd>" +
+          (!p
+            ? "Not configured"
+            : (p.error ? '<span class="warn">' + esc(p.error) + "</span> · " : "") +
+              "Last successful poll · " +
+              when(p.last)) +
+          "</dd>"
+        );
+      })
+      .join("") +
+    "</dl></fieldset>";
+}
+async function load(notify = false) {
+  if (loading) return;
+  loading = true;
+  try {
+    const fresh = await api("state");
+    if (!dirty && !modal.open) {
+      data = fresh;
+      render();
+      if (notify) message("Activity updated");
+    }
+  } catch (e) {
+    message("Could not refresh Splicarr. " + e.message, true);
+  } finally {
+    loading = false;
+  }
+}
+window.addEventListener("hashchange", () => {
+  if (dirty && !confirm("Discard unsaved changes?")) {
+    history.replaceState(null, "", "#" + group + "/" + page);
+    return;
+  }
+  dirty = false;
+  modal.close();
+  search.value = "";
+  toggleNav(false);
+  if (data) render();
+  load();
+});
+window.addEventListener("beforeunload", (e) => {
+  if (dirty) {
+    e.preventDefault();
+    e.returnValue = true;
+  }
+});
+setInterval(() => {
+  if (!document.hidden && group !== "settings" && !modal.open) load();
+}, 30000);
+load();

@@ -1,0 +1,220 @@
+"""Small v3 Sonarr/Radarr client. No queue deletion or download-client writes."""
+
+import json
+import re
+import urllib.parse
+import urllib.request
+
+from .disc import movie, require, season_map
+
+
+def safe(text):
+    clean = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", text).strip(". ")
+    return clean.encode()[:180].decode(errors="ignore")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class Arr:
+    def __init__(self, endpoint):
+        self.endpoint = endpoint
+        self.app = endpoint.name
+        self.tv = self.app == "sonarr"
+        self.id_field = "seriesId" if self.tv else "movieId"
+        self.url = endpoint.url + "/api/v3/"
+        self.key = endpoint.secret or endpoint.key_file.read_text().strip()
+        if not self.key or len(self.key.split()) != 1:
+            raise ValueError(f"Invalid {self.app} key file")
+        self.http = urllib.request.build_opener(NoRedirect)
+
+    def api(self, endpoint, body=None, **params):
+        url = self.url + endpoint + ("?" + urllib.parse.urlencode(params) if params else "")
+        req = urllib.request.Request(
+            url,
+            headers={"X-Api-Key": self.key, "Content-Type": "application/json"},
+            data=None if body is None else json.dumps(body).encode(),
+        )
+        with self.http.open(req, timeout=90) as response:
+            return json.load(response)
+
+    def queue(self):
+        groups = {}
+        page = 1
+        while True:
+            q = self.api(
+                "queue",
+                page=page,
+                pageSize=500,
+                includeUnknownSeriesItems="true",
+                includeUnknownMovieItems="true",
+            )
+            for entry in q["records"]:
+                token = entry.get("downloadId")
+                if token:
+                    groups.setdefault(token, []).append(entry)
+            if page * q["pageSize"] >= q["totalRecords"]:
+                allowed = self.endpoint.clients
+                return {
+                    token: rows
+                    for token, rows in groups.items()
+                    if not allowed or all(r.get("downloadClient") in allowed for r in rows)
+                }
+            require(q["pageSize"] > 0 and q["records"], "incomplete queue page")
+            page += 1
+
+    def plan(self, entries, discs, root):
+        ids = {e.get(self.id_field) for e in entries}
+        require(
+            len(ids) == 1 and None not in ids and 0 not in ids, "missing or mixed library match"
+        )
+        target = ids.pop()
+        if not self.tv:
+            require(len(discs) == 1, "multiple movie discs")
+            details = self.api(f"movie/{target}")
+            require(
+                details.get("hasFile") is False and not details.get("movieFile"),
+                "existing movie protected",
+            )
+            pl = movie(discs[0], details["runtime"])
+            return [
+                {
+                    "target": target,
+                    "playlist": str(pl),
+                    "name": safe(details["title"]) + f" ({details['year']})",
+                }
+            ]
+
+        require(len({row["title"] for row in entries}) == 1, "mixed episode labels")
+        series = self.api(f"series/{target}")
+        require(series["seriesType"] != "daily", "date-ordered series")
+        catalog = self.api("episode", seriesId=target)
+        seasons = {e.get("seasonNumber") for e in entries} - {None}
+        require(0 not in seasons, "specials require review")
+        hint = next(iter(seasons)) if len(seasons) == 1 else None
+        expected = {e["episodeId"] for e in entries if e.get("episodeId")}
+        singles = [e for e in catalog if e["id"] in expected]
+        match = re.search(
+            r"(?i)S(\d{1,3})E(\d{1,4})(?!\d|E|[-_. ]+E?\d{1,3}\b)", entries[0]["title"]
+        )
+        if match:
+            require(
+                len(re.findall(r"(?i)S[0-9]+E[0-9]+", entries[0]["title"])) == 1,
+                "multiple episode labels",
+            )
+            require(len(discs) == len(expected) == len(singles) == 1, "ambiguous single episode")
+            episode = singles[0]
+            require(
+                episode["seasonNumber"] > 0
+                and (not seasons or seasons == {episode["seasonNumber"]}),
+                "season label differs from queue",
+            )
+            require(
+                tuple(map(int, match.groups()))
+                == (episode["seasonNumber"], episode["episodeNumber"]),
+                "episode label differs from queue",
+            )
+            playlists = {
+                episode["id"]: movie(discs[0], episode.get("runtime") or series["runtime"])
+            }
+        else:
+            require(
+                not re.search(r"(?i)S[0-9]+E[0-9]+", entries[0]["title"]), "multi-episode label"
+            )
+            playlists = season_map(discs, catalog, hint, series["runtime"], root)
+        require(expected.issubset(playlists), "queue and disc episode IDs differ")
+        require(expected or hint, "no episode or season match")
+        planned = [e for e in catalog if e["id"] in playlists and not e["hasFile"]]
+        require(planned, "existing episodes protected")
+        require(
+            all(e["seasonNumber"] in seasons for e in planned)
+            if seasons
+            else expected == set(playlists),
+            "unexpected season",
+        )
+        return [
+            {
+                "target": target,
+                "episode": e["id"],
+                "playlist": str(playlists[e["id"]]),
+                "name": safe(series["title"])
+                + f" - S{e['seasonNumber']:02}E{e['episodeNumber']:02}",
+            }
+            for e in planned
+        ]
+
+    def existing(self, item):
+        if self.tv:
+            episode = self.api(f"episode/{item['episode']}")
+            require(
+                episode["seriesId"] == item["target"]
+                and item["name"].endswith(
+                    f"S{episode['seasonNumber']:02}E{episode['episodeNumber']:02}"
+                ),
+                "series or episode changed",
+            )
+            file_id = episode.get("episodeFileId")
+            require(file_id or episode.get("hasFile") is False, "uncertain episode file status")
+            return self.api(f"episodefile/{file_id}") if file_id else None
+        film = self.api(f"movie/{item['target']}")
+        require(film.get("id") == item["target"], "movie changed")
+        if film["hasFile"] or film.get("movieFile"):
+            return film.get("movieFile") or self.api("moviefile", movieId=item["target"])[0]
+        return None
+
+    def payload(self, item, token, path, height, languages):
+        label = f"Bluray-{height}p Remux" if self.tv else f"Remux-{height}p"
+        quality = next(
+            (q["quality"] for q in self.api("qualitydefinition") if q["quality"]["name"] == label),
+            None,
+        )
+        require(quality, "unsupported quality " + label)
+        media = {
+            "path": str(path),
+            "folderName": path.parent.name,
+            "downloadId": token,
+            "quality": {
+                "quality": quality,
+                "revision": {"version": 1, "real": 0, "isRepack": False},
+            },
+            "languages": languages,
+            "indexerFlags": 0,
+        }
+        media[self.id_field] = item["target"]
+        if self.tv:
+            media.update(episodeIds=[item["episode"]], releaseType="singleEpisode")
+        return {"name": "ManualImport", "importMode": "copy", "files": [media]}
+
+    def languages(self, tags):
+        # Preserve the actual track tags in the MKV even for languages unknown to *arr.
+        names = {
+            "eng": "English",
+            "jpn": "Japanese",
+            "por": "Portuguese",
+            "spa": "Spanish",
+            "deu": "German",
+            "ger": "German",
+            "ita": "Italian",
+            "fre": "French",
+            "fra": "French",
+            "kor": "Korean",
+            "chi": "Chinese",
+            "zho": "Chinese",
+            "hin": "Hindi",
+            "rus": "Russian",
+            "dut": "Dutch",
+            "nld": "Dutch",
+            "pol": "Polish",
+            "ara": "Arabic",
+            "swe": "Swedish",
+            "dan": "Danish",
+            "fin": "Finnish",
+            "nor": "Norwegian",
+            "tha": "Thai",
+            "tur": "Turkish",
+        }
+        want = {names.get(tag) for tag in tags}
+        available = self.api("language")
+        return [x for x in available if x["name"] in want] or [x for x in available if x["id"] == 0]

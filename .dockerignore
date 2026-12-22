@@ -1,0 +1,12 @@
+**
+!Dockerfile
+!splicarr/
+splicarr/**
+!splicarr/*.py
+!splicarr/static/
+splicarr/static/**
+!splicarr/static/index.html
+!splicarr/static/app.css
+!splicarr/static/app.js
+!icon.svg
+!LICENSE

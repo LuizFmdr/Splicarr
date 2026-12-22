@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Splicarr">
+  <title>Splicarr</title>
+  <circle cx="64" cy="64" r="62" fill="#20232b"/>
+  <g transform="rotate(-12 64 64)">
+    <path fill="#ff4654" d="M102 26 88 46H51a5 5 0 0 0-2 10l13 5-14 16-7-3C14 63 23 26 50 26Z"/>
+    <path fill="#ee2239" d="M26 102 40 82h37a5 5 0 0 0 2-10l-13-5 14-16 7 3c27 11 18 48-9 48Z"/>
+    <path d="M48 36h39M41 92h39" stroke="#20232b" stroke-width="6" stroke-dasharray="6 5"/>
+  </g>
+</svg>

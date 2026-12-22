@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Splicarr</title>
+    <link rel="icon" href="/icon.svg" />
+    <link rel="stylesheet" href="/app.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <div id="app">
+      <header>
+        <button
+          id="menu"
+          aria-label="Toggle navigation"
+          aria-controls="nav"
+          aria-expanded="false"
+        ></button>
+        <a class="brand" href="#activity/queue"
+          ><img src="/icon.svg" alt="" width="36" height="36" />Splicarr</a
+        >
+        <label id="search"
+          ><span></span
+          ><input type="search" placeholder="Search activity" aria-label="Search activity"
+        /></label>
+        <a id="mode" href="#settings/general"></a>
+        <a id="system" href="#system/status" aria-label="System status"></a>
+      </header>
+      <nav id="nav" aria-label="Main"></nav>
+      <main>
+        <div id="tools" role="group" aria-label="Actions"></div>
+        <div id="content"><p>Loading Splicarr…</p></div>
+      </main>
+      <dialog aria-labelledby="dialog-title"></dialog>
+      <div role="status" id="message" hidden></div>
+    </div>
+  </body>
+</html>

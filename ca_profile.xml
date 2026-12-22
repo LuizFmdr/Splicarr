@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CommunityApplications>
+  <Profile>Splicarr is a Blu-ray playlist worker with a web interface for Sonarr and Radarr. See the project guide for setup and the issue tracker for support.</Profile>
+  <Icon>https://raw.githubusercontent.com/LuizFmdr/Splicarr/main/icon.svg</Icon>
+  <WebPage>https://github.com/LuizFmdr/Splicarr</WebPage>
+</CommunityApplications>

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Container version="2">
+  <Name>splicarr</Name>
+  <Repository>ghcr.io/luizfmdr/splicarr:beta</Repository>
+  <Registry>https://ghcr.io</Registry>
+  <Project>https://github.com/LuizFmdr/Splicarr</Project>
+  <Support>https://github.com/LuizFmdr/Splicarr/issues</Support>
+  <TemplateURL>https://raw.githubusercontent.com/LuizFmdr/Splicarr/main/templates/splicarr.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/LuizFmdr/Splicarr/main/icon.svg</Icon>
+  <Beta>true</Beta>
+  <Overview>Turn unencrypted Blu-ray folders from completed Sonarr or Radarr queues into MKVs without re-encoding. Starts in dry run. Create the private web password file before starting. Sign in as admin, then add Sonarr or Radarr under Settings / Connect. Use on a trusted network behind HTTPS.</Overview>
+  <Category>MediaApp:Video Tools:</Category>
+  <WebUI>http://[IP]:[PORT:8790]/</WebUI>
+  <Network>bridge</Network>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <ExtraParams>--user 99:100 --read-only --tmpfs /tmp:rw,noexec,nosuid,size=128m --cap-drop=ALL --security-opt=no-new-privileges</ExtraParams>
+  <Config Name="Completed downloads" Target="/downloads" Mode="ro" Type="Path" Display="always" Required="true" Description="Parent of completed downloads, mounted read-only."/>
+  <Config Name="Shared staging" Target="/stage" Mode="rw" Type="Path" Display="always" Required="true" Description="Dedicated directory also visible to the importing apps."/>
+  <Config Name="Private job state" Target="/state" Mode="rw" Type="Path" Display="always" Required="true" Default="/mnt/user/appdata/splicarr/state">/mnt/user/appdata/splicarr/state</Config>
+  <Config Name="Web interface" Target="8790" Default="8790" Mode="tcp" Type="Port" Display="always" Required="true" Description="Private HTTP interface for the administrator.">8790</Config>
+  <Config Name="Web port inside container" Target="WEB_PORT" Type="Variable" Display="advanced" Required="true" Default="8790">8790</Config>
+  <Config Name="Credentials directory" Target="/keys" Mode="ro" Type="Path" Display="always" Required="true" Description="Create a file named web containing a strong unique password of at least 12 printable ASCII characters. Username is admin." Default="/mnt/user/appdata/splicarr/keys">/mnt/user/appdata/splicarr/keys</Config>
+</Container>
