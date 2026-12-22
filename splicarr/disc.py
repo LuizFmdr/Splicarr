@@ -5,7 +5,9 @@ import json
 import os
 import re
 from collections import defaultdict
+from functools import cache
 from pathlib import Path
+from typing import NamedTuple
 
 SECTOR = 2048  # DVD addresses count sectors.
 
@@ -87,6 +89,7 @@ def title_number(playlist):
 def read_ifo(path):
     """Return a bounds-checked reader of the big-endian numbers in a DVD index."""
     require(path.is_file(), f"missing {path.name}")
+    require(not path.is_symlink(), "linked DVD index")
     require(path.stat().st_size <= 4_000_000, "oversized DVD index")
     data = path.read_bytes()
     kind = b"DVDVIDEO-VMG" if path.name == "VIDEO_TS.IFO" else b"DVDVIDEO-VTS"
@@ -103,17 +106,30 @@ def dvd_ticks(time):
     """Convert a DVD hh:mm:ss:ff time to 45 kHz. NTSC counts 30 frames at 29.97 per second."""
     if not time:
         return 0
-    hours, minutes, seconds, frames = (
-        (byte >> 4) * 10 + (byte & 15) for byte in (time & 0xFFFFFF3F).to_bytes(4, "big")
-    )
+    digits, rate = f"{time & 0xFFFFFF3F:08x}", time >> 6 & 3
+    require(digits.isdecimal() and rate in (1, 3), "invalid DVD time")
+    hours, minutes, seconds, frames = (int(digits[i : i + 2]) for i in range(0, 8, 2))
     seconds += hours * 3600 + minutes * 60
-    rate = time >> 6 & 3
-    require(rate in (1, 3), "invalid DVD time")
     return (seconds * 25 + frames) * 1800 if rate == 1 else (seconds * 30 + frames) * 3003 // 2
 
 
-def dvd_cells(playlist):
-    """Return the title set and its (first, last VOBU, last sector, ticks) cells in play order."""
+class Cell(NamedTuple):
+    first: int  # Sectors, counted from the start of the title set.
+    last_unit: int
+    last: int
+    ticks: int
+    restarts: bool  # The clock does not continue from the previous cell.
+    chapter: bool
+
+
+class Title(NamedTuple):
+    title_set: int
+    tracks: str  # Titles can share their scenes and differ only in audio and subtitles.
+    cells: list
+
+
+def read_title(playlist):
+    """Read a DVD title. Reject one whose cells do not simply play in order."""
     index = read_ifo(playlist.parent / "VIDEO_TS.IFO")
     entry = index(0xC4, 4) * SECTOR + 8 + 12 * (title_number(playlist) - 1)
     require(index(entry + 1, 1) == 1, "multi-angle title")
@@ -121,27 +137,43 @@ def dvd_cells(playlist):
     ifo = read_ifo(playlist.parent / f"VTS_{title_set:02}_0.IFO")
     marks = ifo(0xC8, 4) * SECTOR
     marks += ifo(marks + 8 + 4 * (title - 1), 4)
+    chapters = [(ifo(marks + 4 * i), ifo(marks + 4 * i + 2)) for i in range(index(entry + 2))]
     # FFmpeg reads one program chain from its start. Anything else would lose material.
-    chains = {ifo(marks + 4 * i) for i in range(index(entry + 2))}
-    require(len(chains) == 1 and ifo(marks + 2) == 1, "title is not one whole program chain")
+    chains = {chain for chain, _ in chapters}
+    require(len(chains) == 1 and chapters[0][1] == 1, "title is not one whole program chain")
     chain = ifo(0xCC, 4) * SECTOR
     chain += ifo(chain + 8 * chains.pop() + 4, 4)
-    require(ifo(chain + 0xA3, 1) == 0, "shuffled title")
-    first = chain + ifo(chain + 0xE8)
-    cells = range(first, first + 24 * ifo(chain + 3, 1), 24)
-    # Interleaved cells also hold sectors of another version of the scene.
-    require(not any(ifo(at, 1) & 4 for at in cells), "interleaved title")
-    return title_set, [
-        (ifo(at + 8, 4), ifo(at + 16, 4), ifo(at + 20, 4), dvd_ticks(ifo(at + 4, 4)))
-        for at in cells
-    ]
+    require(ifo(chain + 0xA2, 1) == 0, "shuffled title")
+    programs = chain + ifo(chain + 0xE6) - 1
+    starts = {ifo(programs + program, 1) for _, program in chapters}
+    count = ifo(chain + 3, 1)
+    cells = []
+    for n in range(1, count + 1):
+        at = chain + ifo(chain + 0xE8) + 24 * (n - 1)
+        flags = ifo(at, 1)
+        # These cells also hold sectors of another version of the scene.
+        require(not flags & 0xF4, "interleaved title")
+        # A command can jump to another cell. After the last cell nothing is left to skip.
+        require(n == count or not ifo(at + 3, 1), "title with commands between scenes")
+        cells.append(
+            Cell(
+                first=ifo(at + 8, 4),
+                last_unit=ifo(at + 16, 4),
+                last=ifo(at + 20, 4),
+                ticks=dvd_ticks(ifo(at + 4, 4)),
+                restarts=n == 1 or bool(flags & 2),
+                chapter=n in starts,
+            )
+        )
+    return Title(title_set, cut_id(ifo(chain + 0x0C, 144))[:8], cells)
 
 
 def parse(path):
     if is_dvd(path):
-        title_set, cells = dvd_cells(path)
+        title = read_title(path)
         return tuple(
-            (f"{title_set:02}:{first}-{last}", 0, ticks) for first, _, last, ticks in cells
+            (f"{title.title_set:02}:{c.first}-{c.last}:{title.tracks}", 0, c.ticks)
+            for c in title.cells
         )
     # HDMV PlayItems use 45 kHz timestamps. Match exact cuts, not rounded lengths.
     require(path.stat().st_size <= 4_000_000, "oversized playlist")
@@ -225,32 +257,48 @@ def movie(disc, runtime):
     return matches[0][1]
 
 
+def divide(cuts, singles):
+    """List the ways to split a DVD play-all into titles, at most the two with most titles.
+
+    Up to a minute of logos can come before, between and after them.
+    """
+
+    @cache
+    def ways(at):
+        found, skipped = set(), 0
+        while skipped <= 60 and at < len(cuts):
+            for title in singles:
+                if cuts[at : at + len(title)] == title:
+                    found |= {(title, *rest) for rest in ways(at + len(title))}
+            skipped += length(cuts[at : at + 1])
+            at += 1
+        if skipped <= 60:
+            found.add(())
+        return sorted(found, key=len)[-2:]
+
+    return ways(0)
+
+
 def episodes(disc, runtime):
     require(runtime and runtime >= 4, "no reliable Sonarr runtime")
     entries = titles(disc)
 
-    # A Blu-ray episode is one clip. A DVD episode has a cell for each chapter.
-    single = [
-        cuts
-        for cuts, path in entries.items()
-        if 0.70 * runtime * 60 <= length(cuts) <= 1.30 * runtime * 60
-        and (len(cuts) == 1 or is_dvd(path))
-    ]
-
-    def split(cuts):
-        """Divide a play-all into episodes. Ignore short logos and menus between them."""
-        found = []
-        while cuts:
-            fits = [e for e in single if cuts[: len(e)] == e]
-            if len(fits) > 1 or not fits and length(cuts[:1]) > 60:
-                return ()
-            found += fits
-            cuts = cuts[len(fits[0]) if fits else 1 :]
-        return tuple(found)
+    def plausible(cuts):
+        return 0.70 * runtime * 60 <= length(cuts) <= 1.30 * runtime * 60
 
     # Require a unique play-all sequence whose individual full-length cuts are
     # each also available as their own playlist.
-    sequences = {seq for seq in map(split, entries) if len(seq) >= 2}
+    if disc.name == "VIDEO_TS":
+        # A DVD episode has a cell for each chapter.
+        singles = [cuts for cuts in entries if plausible(cuts)]
+        sequences = {seq for cuts in entries for seq in divide(cuts, singles) if len(seq) >= 2}
+    else:
+        sequences = set()
+        for cuts in entries:
+            # Ignore short logos and menus.
+            main = tuple((c,) for c in cuts if length((c,)) > 60)
+            if len(main) >= 2 and all(plausible(c) and c in entries for c in main):
+                sequences.add(main)
     require(len(sequences) == 1, f"{disc.parent.name}: ambiguous or missing play-all")
     seq = sequences.pop()
     clips = [c[0] for cuts in seq for c in cuts]
@@ -350,36 +398,41 @@ def title_reader(playlist, title_set):
                     data += inp.read(count * SECTOR - len(data))
                 at = size
             at -= size
+        require(len(data) == count * SECTOR, f"incomplete title set {title_set}")
         return data
 
     return read, sum(size for _, size in files)
 
 
-def is_navigation(sector):
-    return sector[:4] == b"\0\0\1\xba" and sector[0x26:0x2A] == b"\0\0\1\xbf"
+def is_navigation(data, at):
+    return data[at + 0x26 : at + 0x2A] == b"\0\0\1\xbf"
+
+
+def check_sector(data, at):
+    require(data[at : at + 4] == b"\0\0\1\xba", "damaged DVD")
+    stream = data[at + 0x11]
+    audio_video = stream == 0xBD or 0xC0 <= stream <= 0xEF
+    require(not (audio_video and data[at + 0x14] & 0x30), "encrypted DVD")
 
 
 def check_title(playlist):
-    """Verify that every cell of a DVD title is present, in place and readable."""
-    title_set, cells = dvd_cells(playlist)
+    """Verify that a DVD title is in place and looks readable. The copy checks every sector."""
+    title_set, _, cells = read_title(playlist)
     read, available = title_reader(playlist, title_set)
-    for first, last_unit, last, _ in cells:
+    for cell in cells:
         require(
-            first <= last_unit <= last and (last + 1) * SECTOR <= available,
+            cell.first <= cell.last_unit <= cell.last and (cell.last + 1) * SECTOR <= available,
             f"incomplete title set {title_set}",
         )
         # Navigation packs record their own address, so a missing or shifted part shows.
-        for sector in (first, last_unit):
+        for sector in (cell.first, cell.last_unit):
             pack = read(sector, 1)
+            check_sector(pack, 0)
             require(
-                is_navigation(pack) and int.from_bytes(pack[0x2D:0x31], "big") == sector,
+                is_navigation(pack, 0) and int.from_bytes(pack[0x2D:0x31], "big") == sector,
                 f"damaged title set {title_set}",
             )
-        sample = read(first, min(last - first + 1, 128))
-        for i in range(0, len(sample), SECTOR):
-            stream = sample[i + 0x11]
-            require(
-                not (stream == 0xBD or 0xC0 <= stream <= 0xEF) or not sample[i + 0x14] & 0x30,
-                "encrypted DVD",
-            )
-    return sum(last - first + 1 for first, _, last, _ in cells) * SECTOR
+        sample = read(cell.first, min(cell.last - cell.first + 1, 128))
+        for at in range(0, len(sample), SECTOR):
+            check_sector(sample, at)
+    return sum(cell.last - cell.first + 1 for cell in cells) * SECTOR

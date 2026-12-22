@@ -187,13 +187,27 @@ class DvdTests(unittest.TestCase):
         make_dvd(self.dvd, [(1, 1300), (2, 100), (3, 1390)], [(1, 1300)], [(1, 1300), (2, 100)])
         with self.assertRaisesRegex(disc.Review, "play-all"):
             disc.episodes(self.dvd, 24)
+        # A short scene could belong to the episode or be a logo before it.
+        a, b, c, d = (1, 30), (2, 1200), (3, 30), (4, 1200)
+        for titles in ([[a, b, c, d], [a, b], [b, c], [d]], [[b, c, d], [b], [c, d], [d]]):
+            make_dvd(self.dvd, *titles)
+            with self.assertRaisesRegex(disc.Review, "play-all"):
+                disc.episodes(self.dvd, 20)
+        make_dvd(self.dvd, [a, b, c, d], [a, b], [d])
+        self.assertEqual(
+            disc.episodes(self.dvd, 20), [self.dvd / "title-02", self.dvd / "title-03"]
+        )
 
     def test_titles_that_cannot_be_copied_whole(self):
         for name, offset, value, reason in [
             ("VIDEO_TS.IFO", 2048 + 8 + 1, b"\2", "multi-angle"),
             ("VTS_01_0.IFO", 2048 + 12 + 2, b"\0\2", "program chain"),
             ("VTS_01_0.IFO", 2048 + 12 + 4, b"\0\2", "program chain"),
-            ("VTS_01_0.IFO", 4096 + 16 + 0xA3, b"\1", "shuffled"),
+            ("VTS_01_0.IFO", 4096 + 16 + 0xA2, b"\1", "shuffled"),
+            ("VTS_01_0.IFO", 4096 + 16 + 0xEC, b"\4", "interleaved"),
+            ("VTS_01_0.IFO", 4096 + 16 + 0xEC, b"\x50", "interleaved"),
+            ("VTS_01_0.IFO", 4096 + 16 + 0xEC + 3, b"\1", "commands"),
+            ("VTS_01_0.IFO", 4096 + 16 + 0xEC + 6, b"\x2b", "invalid DVD time"),
             ("VIDEO_TS.IFO", 0, b"x", "invalid DVD index"),
             ("VTS_01_0.IFO", 0xCC, b"\xff", "truncated DVD index"),
         ]:
@@ -202,6 +216,29 @@ class DvdTests(unittest.TestCase):
                 self.patch(name, offset, value)
                 with self.assertRaisesRegex(disc.Review, reason):
                     disc.movie(self.dvd, 100)
+
+        # A pause or a command after the last scene leaves nothing out.
+        make_dvd(self.dvd, [(0, 3000), (1, 3000)])
+        self.patch("VTS_01_0.IFO", 4096 + 16 + 0xA3, b"\1")
+        self.patch("VTS_01_0.IFO", 4096 + 16 + 0xEC + 24 + 3, b"\1")
+        self.assertEqual(disc.movie(self.dvd, 100), self.dvd / "title-01")
+
+    def test_titles_with_the_same_scenes_and_other_tracks_are_distinct(self):
+        make_dvd(self.dvd, [(0, 6000)], [(0, 6000)])
+        self.assertEqual(disc.movie(self.dvd, 100), self.dvd / "title-01")
+        self.patch("VTS_01_0.IFO", 4096 + 2048 + 24 + 0x0C, b"\x81")
+        with self.assertRaisesRegex(disc.Review, "2 distinct cuts"):
+            disc.movie(self.dvd, 100)
+        found = disc.choices([{"name": "Film"}], [self.dvd], 100)["playlists"]
+        self.assertEqual(len({cut["cut"] for cut in found}), 2)
+
+    def test_linked_index(self):
+        make_dvd(self.dvd, [(0, 6000)])
+        index = self.dvd / "VTS_01_0.IFO"
+        index.rename(self.root / "outside")
+        index.symlink_to(self.root / "outside")
+        with self.assertRaisesRegex(disc.Review, "linked"):
+            disc.movie(self.dvd, 100)
 
     def test_choices_skip_titles_that_cannot_be_copied_whole(self):
         make_dvd(self.dvd, [(0, 3000)], [(1, 2000)])
@@ -270,11 +307,13 @@ def make_dvd(folder, *titles, ntsc=False):
         chain = n * 2048 + 8 + 8 * len(titles)
         put(ifo, 4096 + 8 + 8 * n + 4, chain, 4)
         put(ifo, 4096 + chain + 3, len(cells), 1)
+        put(ifo, 4096 + chain + 0xE6, 0xEC + 24 * len(cells), 2)
         put(ifo, 4096 + chain + 0xE8, 0xEC, 2)
         for i, (cell, seconds) in enumerate(cells):
             put(ifo, 2048 + marks, n + 1, 2)
             put(ifo, 2048 + marks + 2, i + 1, 2)
             marks += 4
+            put(ifo, 4096 + chain + 0xEC + 24 * len(cells) + i, i + 1, 1)
             at = 4096 + chain + 0xEC + 24 * i
             hours, minutes = seconds // 3600, seconds // 60 % 60
             digits = f"{hours:02}{minutes:02}{seconds % 60:02}{'c0' if ntsc else '40'}"
