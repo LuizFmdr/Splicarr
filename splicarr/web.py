@@ -1,10 +1,10 @@
 """Optional single-admin interface for trusted networks."""
 
 import base64
-import hashlib
 import hmac
 import json
 import os
+import secrets
 import shutil
 import threading
 import time
@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .arr import Arr
 from .config import APPS, options, read_preferences, settings
-from .worker import save
+from .worker import request_id, request_lock, revision, save, sync_directory
 
 STATIC = Path(__file__).parent / "static"
 FILES = {
@@ -39,14 +39,18 @@ def load(file):
         return None, 0
 
 
-def revision(job):
-    # Detect changes to hidden queue IDs and playlist cuts as well as visible fields.
-    return hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()
-
-
 def jobs(cfg):
     for app in APPS:
         name = app.lower()
+        pending = {}
+        for file in cfg.state.glob(f"requests/{name}-*.json"):
+            request, stamp = load(file)
+            if not request:
+                continue
+            request["requestId"] = request_id(request)
+            live = load(cfg.state / (file.stem + ".json"))[0] or {}
+            if live.get("lastRequestId") != request["requestId"]:
+                pending[file.stem] = (request, stamp)
         preview = cfg.state / (name + ".preview.json")
         sources = []
         if preview.exists() and any(a.name == name for a in cfg.apps):
@@ -55,20 +59,26 @@ def jobs(cfg):
         for file, dry in sources:
             data, updated = load(file)
             for job in (data if dry else [data]) if data else []:
-                request = load(cfg.state / "requests" / (job["id"] + ".json"))[0] or {}
-                action = request.get("action")
-                if action not in (("approve", "choose") if dry else ("retry", "choose")):
-                    request, action = {}, None
-                live = (cfg.state / (job["id"] + ".json")).exists()
-                # Decisions made during a dry run stay visible until the worker takes them.
-                if job["status"] == "ignored" or dry and not (cfg.dry_run or action and not live):
+                key = job["id"]
+                version = revision(job)
+                request = pending.get(key, ({}, 0))[0]
+                if request:
+                    if request.get("preview", request["action"] != "retry") != dry:
+                        request = {}
+                    elif request.get("revision", version) != version:
+                        # Never display an earlier choice against a different release.
+                        continue
+                if job["status"] == "ignored" or dry and not (cfg.dry_run or request):
                     continue
+                if request:
+                    pending.pop(key)
                 choices = job.get("choices") if job["status"] == "review" else None
                 picks = request.get("items") or job.get("picks") or []
                 yield {
                     "id": job["id"],
-                    "revision": revision(job),
-                    "request": action,
+                    "revision": version,
+                    "request": request.get("action"),
+                    "requestId": request.get("requestId"),
                     "app": name,
                     "preview": dry,
                     "updated": updated,
@@ -83,6 +93,23 @@ def jobs(cfg):
                         "picks": {i["name"]: i["playlist"] for i in picks},
                     },
                 }
+
+        # A preview can change or disappear before the next live poll.
+        for key, (request, stamp) in pending.items():
+            yield {
+                "id": key,
+                "app": name,
+                "preview": request.get("preview", True),
+                "revision": request.get("revision"),
+                "request": request["action"],
+                "requestId": request["requestId"],
+                "status": "review",
+                "label": request.get("label", "Pending decision"),
+                "reason": "The original release is missing or has changed. Undo to withdraw this decision.",
+                "updated": stamp,
+                "items": [],
+                "choices": None,
+            }
 
 
 def snapshot(errors):
@@ -173,14 +200,40 @@ def change(body, test=False):
 
 
 def act(body):
-    """Leave a request for the worker, which owns the job records."""
+    """Serialize changes to requests with the worker taking them."""
     cfg = settings(allow_empty=True)
-    body = body if isinstance(body, dict) else {}
+    with request_lock:
+        return decide(cfg, body if isinstance(body, dict) else {})
+
+
+def decide(cfg, body):
     action = body.get("action")
+
+    if action == "undo":
+        queued = next(
+            (
+                j
+                for j in jobs(cfg)
+                if j["id"] == body.get("id")
+                and j["requestId"]
+                and j["requestId"] == body.get("requestId")
+            ),
+            None,
+        )
+        if not queued:
+            raise ValueError("This decision is no longer pending. Refresh to check its status.")
+        file = cfg.state / "requests" / (queued["id"] + ".json")
+        file.unlink()
+        sync_directory(file.parent)
+        return {"message": "Pending decision withdrawn."}
 
     def allowed(job):
         if action == "choose":
-            return job["choices"]
+            return (
+                job["choices"]
+                and job["request"] in (None, "choose")
+                and job["requestId"] == body.get("requestId")
+            )
         wanted = {"approve": (True, "planned"), "retry": (False, "review")}.get(str(action))
         return (job["preview"], job["status"]) == wanted
 
@@ -206,7 +259,13 @@ def act(body):
         or [shown(i) for i in record.get("items", [])] != body.get("items")
     ):
         raise ValueError("This release changed. Refresh and check it again.")
-    request = {"action": action}
+    request = {
+        "action": action,
+        "requestId": secrets.token_hex(16),
+        "revision": job["revision"],
+        "preview": job["preview"],
+        "label": job["label"],
+    }
     if action in ("approve", "choose"):
         if not record.get("identity"):
             raise ValueError("Refresh this release before deciding.")
@@ -217,10 +276,15 @@ def act(body):
         request.update(choices=record.get("choices"), items=chosen(record, body.get("picks")))
     folder = cfg.state / "requests"
     folder.mkdir(mode=0o750, exist_ok=True)
-    save(folder / (job["id"] + ".json"), request)
+    file = folder / (job["id"] + ".json")
+    updating = action == "choose" and job["request"] == "choose"
+    if file.exists() and not updating:
+        raise ValueError("A decision is already queued. Undo it before choosing again.")
+    save(file, request)
     done = {"approve": "Approved.", "retry": "Retry requested.", "choose": "Playlist chosen."}
     when = "when Dry Run is off" if cfg.dry_run else "at the next poll"
-    return {"message": f"{done[action]} It runs {when}."}
+    result = "Playlist choice updated." if updating else done[action]
+    return {"message": f"{result} It runs {when}."}
 
 
 def chosen(record, picks):

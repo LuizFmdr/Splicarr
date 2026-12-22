@@ -201,13 +201,66 @@ class InterfaceTests(unittest.TestCase):
         )
         self.assertTrue(self.wake.is_set())
         saved = json.loads((self.state / "requests/sonarr-a.json").read_text())
-        self.assertEqual(saved, {"action": "approve", "items": [raw], "identity": ["preview-id"]})
+        self.assertEqual(saved["action"], "approve")
+        self.assertEqual(saved["items"], [raw])
+        self.assertEqual(saved["identity"], ["preview-id"])
         rows = {j["id"]: j["request"] for j in self.request("/api/state")["jobs"]}
         self.assertEqual(rows, {"sonarr-a": "approve", "sonarr-b": "retry"})
         with patch.dict(os.environ, {"DRY_RUN": "false"}):
             self.assertEqual(len(self.request("/api/state")["jobs"]), 2)
             (self.state / "requests/sonarr-a.json").unlink()
             self.assertEqual(len(self.request("/api/state")["jobs"]), 1)
+
+    def test_undo_withdraws_only_the_selected_pending_decision(self):
+        self.request("/api/settings", {"revision": 0, "changes": self.app})
+        plan = {
+            "id": "sonarr-a",
+            "status": "planned",
+            "label": "Example",
+            "items": [],
+            "identity": ["private-queue-id"],
+        }
+        preview = self.state / "sonarr.preview.json"
+        preview.write_text(json.dumps([plan]))
+        job = self.request("/api/state")["jobs"][0]
+        approve = {**job, "action": "approve"}
+        self.request("/api/jobs", approve)
+        self.request("/api/jobs", approve, expected=400)
+        queued = self.request("/api/state")["jobs"][0]
+        undo = {"id": job["id"], "action": "undo", "requestId": queued["requestId"]}
+        self.request("/api/jobs", {**undo, "id": "../private/settings"}, expected=400)
+        self.request("/api/jobs", {**undo, "requestId": None}, expected=400)
+        self.request("/api/jobs", undo)
+        self.assertFalse((self.state / "requests/sonarr-a.json").exists())
+        self.assertEqual(json.loads(preview.read_text()), [plan])
+        self.request("/api/jobs", approve)
+        # The same job and same choice can have a different pending decision.
+        self.request("/api/jobs", undo, expected=400)
+        new = self.request("/api/state")["jobs"][0]
+        self.assertNotEqual(queued["requestId"], new["requestId"])
+        self.assertEqual(new["request"], "approve")
+        for snapshot in ([dict(plan, identity=["different"])], []):
+            preview.write_text(json.dumps(snapshot))
+            jobs = self.request("/api/state")["jobs"]
+            self.assertEqual(len(jobs), 1)
+            self.assertEqual(jobs[0]["status"], "review")
+            self.assertEqual(jobs[0]["requestId"], new["requestId"])
+            self.assertNotIn("private-queue-id", json.dumps(jobs))
+        with patch.dict(os.environ, {"DRY_RUN": "false"}):
+            self.request("/api/jobs", {**undo, "requestId": new["requestId"]})
+            self.assertFalse(self.request("/api/state")["jobs"])
+
+    def test_undo_retry_preserves_the_live_hold(self):
+        held = {"id": "radarr-b", "status": "review", "label": "Held", "items": []}
+        file = self.state / "radarr-b.json"
+        file.write_text(json.dumps(held))
+        job = self.request("/api/state")["jobs"][0]
+        self.request("/api/jobs", {**job, "action": "retry"})
+        queued = self.request("/api/state")["jobs"][0]
+        self.request("/api/jobs", {**queued, "action": "undo"})
+        self.assertEqual(json.loads(file.read_text()), held)
+        self.assertIsNone(self.request("/api/state")["jobs"][0]["request"])
+        self.request("/api/jobs", {**queued, "action": "undo"}, expected=400)
 
     def test_choose_accepts_only_offered_playlists(self):
         self.request("/api/settings", {"revision": 0, "changes": self.app})
@@ -252,3 +305,13 @@ class InterfaceTests(unittest.TestCase):
             job = self.request("/api/state")["jobs"][0]
         self.assertEqual(job["request"], "choose")
         self.assertEqual(job["choices"]["picks"], {second: "/downloads/a"})
+        update = {**body, "picks": {second: "/downloads/b"}, "requestId": job["requestId"]}
+        self.request("/api/jobs", update)
+        self.request("/api/jobs", update, expected=400)
+        self.request("/api/jobs", {**job, "action": "undo"}, expected=400)
+        changed = self.request("/api/state")["jobs"][0]
+        self.assertEqual(changed["choices"]["picks"], {second: "/downloads/b"})
+        self.assertNotEqual(changed["requestId"], job["requestId"])
+        self.request("/api/jobs", {**changed, "action": "undo"})
+        self.request("/api/jobs", update, expected=400)
+        self.assertEqual(self.request("/api/state")["jobs"][0]["choices"]["picks"], {})
