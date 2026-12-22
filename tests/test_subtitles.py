@@ -186,13 +186,25 @@ class CheckerTests(unittest.TestCase):
 
         class Fake:
             asked = 0
+            paused = True
 
-            def reject(self, video, path):
+            def source(self, video, path):
+                return {"provider": "example", "subtitles_path": path}
+
+            def ready(self, provider):
+                return not Fake.paused
+
+            def reject(self, download):
                 Fake.asked += 1
-                path.write_text(f"b{Fake.asked}")
-                return True
+                download["subtitles_path"].write_text(f"b{Fake.asked}")
 
         work = Checker(self.state, fix=True, bazarr=Fake())
+        work.folder(self.season)
+        self.assertEqual(self.rows(work), {"E1": "waiting"})
+        self.assertEqual((sub.read_text(), Fake.asked), ("b0", 0))
+        self.assertFalse(work.pending(self.season / "E1.mkv", sub))
+        work.db.execute("UPDATE subtitles SET checked = 0")
+        Fake.paused = False
         for _ in range(6):
             work.folder(self.season)
             os.utime(sub, (Fake.asked + 1, Fake.asked + 1))
@@ -302,10 +314,14 @@ class TranscriptTests(unittest.TestCase):
 
 
 class BazarrTests(unittest.TestCase):
-    def test_reject_blacklists_the_download(self):
+    def test_a_download_is_found_and_blacklisted(self):
         posts = []
         video, sub = "/tv/Show/S01/E1.mkv", "/tv/Show/S01/E1.en.srt"
         data = {
+            "/api/providers": [
+                {"name": "example", "status": "Good"},
+                {"name": "other", "status": "DownloadLimitExceeded"},
+            ],
             "/api/series": [
                 {"path": "/tv/Other", "sonarrSeriesId": 1},
                 {"path": "/tv/Show", "sonarrSeriesId": 2},
@@ -344,8 +360,10 @@ class BazarrTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         client = Bazarr(f"http://127.0.0.1:{server.server_port}", "key")
-        self.assertTrue(client.reject(Path(video), Path(sub)))
-        self.assertFalse(client.reject(Path(video), Path("/tv/Show/S01/E1.pt.srt")))
+        self.assertIsNone(client.source(Path(video), Path("/tv/Show/S01/E1.pt.srt")))
+        self.assertTrue(client.ready("example"))
+        self.assertFalse(client.ready("other"))
+        client.reject(client.source(Path(video), Path(sub)))
         ((path, key, body),) = posts
         self.assertEqual((path, key), ("/api/episodes/blacklist", "key"))
         self.assertEqual((body["subs_id"], body["episodeid"]), (["99"], ["7"]))

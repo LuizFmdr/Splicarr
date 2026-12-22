@@ -27,6 +27,7 @@ SETTLED = 300  # ms. A repaired file may measure this far off before it is held.
 # pairings in one season none reached 3.9, but one in thirteen landed within the 3 seconds.
 PLAUSIBLE_MS, PLAUSIBLE_SIGMA = 3000, 4.5
 DOWNLOADS = 3  # replacements requested from Bazarr per subtitle
+RETRY = 3600  # seconds before asking again when a provider is paused
 SURE = 0.8  # share of lines that must land within half a second to trust a transcript
 RESCAN = 600  # seconds between looks for new files
 STAMP = re.compile(rb"(\d{1,3}):(\d\d):(\d\d)[,.](\d{3})")
@@ -283,8 +284,8 @@ class Bazarr:
         with self.http.open(request, timeout=600) as response:
             return json.loads(response.read() or b"null")
 
-    def reject(self, video, sub):
-        """Blacklist the download behind this file. Bazarr deletes it and gets the next best."""
+    def source(self, video, sub):
+        """The download behind this file, if Bazarr has a record of it."""
         for series in self.api("series")["data"]:
             if not video.is_relative_to(series["path"]):
                 continue
@@ -295,19 +296,24 @@ class Bazarr:
                 history = self.api("episodes/history", episodeid=episode["sonarrEpisodeId"])
                 for entry in history["data"]:
                     if entry["subtitles_path"] == str(sub) and entry["subs_id"]:
-                        self.api(
-                            "episodes/blacklist",
-                            {
-                                "seriesid": number,
-                                "episodeid": episode["sonarrEpisodeId"],
-                                "provider": entry["provider"],
-                                "subs_id": entry["subs_id"],
-                                "language": entry["language"]["code2"],
-                                "subtitles_path": str(sub),
-                            },
-                        )
-                        return True
-        return False
+                        return {
+                            "seriesid": number,
+                            "episodeid": episode["sonarrEpisodeId"],
+                            "provider": entry["provider"],
+                            "subs_id": entry["subs_id"],
+                            "language": entry["language"]["code2"],
+                            "subtitles_path": str(sub),
+                        }
+        return None
+
+    def ready(self, provider):
+        """False while a provider is paused, for example by its daily download limit."""
+        states = {entry["name"]: entry["status"] for entry in self.api("providers")["data"]}
+        return states.get(provider, "Good") == "Good"
+
+    def reject(self, download):
+        """Blacklist a download. Bazarr deletes the file first and then looks for the next best."""
+        self.api("episodes/blacklist", download)
 
 
 class Checker:
@@ -327,10 +333,12 @@ class Checker:
         if time.time() - max(video.stat().st_mtime, sub.stat().st_mtime) < self.grace:
             return False
         row = self.db.execute(
-            "SELECT stamp, status FROM subtitles WHERE path = ?", (str(sub),)
+            "SELECT stamp, status, checked FROM subtitles WHERE path = ?", (str(sub),)
         ).fetchone()
         if not row or row[0] != self.stamp(video, sub):
             return True
+        if row[1] == "waiting":
+            return self.fix and time.time() - row[2] > RETRY
         # Findings from check mode, or from before Bazarr was connected, are open work now.
         return self.fix and (
             row[1] in ("off", "wrong") or (row[1] == "unmatched" and self.bazarr is not None)
@@ -485,12 +493,15 @@ class Checker:
             self.record(video, sub, "unmatched", detail)
         elif row and row[0] >= DOWNLOADS:
             self.record(video, sub, "held", f"{detail}, {DOWNLOADS} downloads did not fit")
+        elif not (source := self.bazarr.source(video, sub)):
+            self.record(video, sub, "held", f"{detail}, Bazarr has no record of this file")
+        elif not self.bazarr.ready(source["provider"]):
+            # Asking now would delete the file with nothing to replace it.
+            self.record(video, sub, "waiting", f"{detail}, {source['provider']} is paused")
         else:
             self.keep(sub)
-            if self.bazarr.reject(video, sub):
-                self.record(video, sub, "requested", detail, 1)
-            else:
-                self.record(video, sub, "held", f"{detail}, Bazarr has no record of this file")
+            self.bazarr.reject(source)
+            self.record(video, sub, "requested", detail, 1)
 
 
 def checker(cfg, state, grace=0):

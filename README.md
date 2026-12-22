@@ -72,7 +72,7 @@ docker exec splicarr python3 -m splicarr subtitles "/tv/Example Show/Season 01"
 
 The first command prints the findings. The second checks one folder now. Splicarr looks for new files about every 10 minutes and starts with the newest. The first pass reads the audio of every video that has an external subtitle, so a large library can take days. Results show on the command line only.
 
-Statuses are `ok`, `off` (would be moved), `wrong` (another episode), `unmatched` (another episode, no replacement here and no Bazarr set), `fixed`, `requested` (waiting for Bazarr), `unsure` (seems right, speech too unclear to move it), `suspect` (no clear match with any video in the folder), `held` (a repair did not check out or Bazarr could not help), `restored` and `failed`. Shows with constant music, laughter or little dialogue often end up `unsure`. Forced subtitles are skipped. Two languages are never mixed.
+Statuses are `ok`, `off` (would be moved), `wrong` (another episode), `unmatched` (another episode, no replacement here and no Bazarr set), `fixed`, `requested` (asked Bazarr for another one), `waiting` (the provider is paused, asked again later), `unsure` (seems right, speech too unclear to move it), `suspect` (no clear match with any video in the folder), `held` (a repair did not check out or Bazarr could not help), `restored` and `failed`. Shows with constant music, laughter or little dialogue often end up `unsure`. Forced subtitles are skipped. Two languages are never mixed.
 
 ## Command-line dry run
 
