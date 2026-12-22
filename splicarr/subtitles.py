@@ -1,0 +1,462 @@
+"""Check external subtitles against the sound of their videos and repair them."""
+
+import bisect
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+from contextlib import closing
+from pathlib import Path
+
+from .arr import NoRedirect
+
+VIDEOS = {".mkv", ".mp4", ".m4v", ".avi", ".ts", ".webm"}
+SUBTITLES = {".srt", ".ass", ".ssa", ".vtt"}
+CLOSE = 200  # ms. Smaller errors are hard to notice, and measuring speech is not exact.
+SETTLED = 300  # ms. A repaired file may measure this far off before it is held.
+# An uncertain answer this close and this strong is still the right episode. Of 132 wrong
+# pairings in one season none reached 3.9, but one in thirteen landed within the 3 seconds.
+PLAUSIBLE_MS, PLAUSIBLE_SIGMA = 3000, 4.5
+DOWNLOADS = 3  # replacements requested from Bazarr per subtitle
+RESCAN = 600  # seconds between looks for new files
+STAMP = re.compile(rb"(\d{1,3}):(\d\d):(\d\d)[,.](\d{3})")
+
+
+class Unreadable(Exception):
+    """LAPSE could not read the video or the subtitle."""
+
+
+def ms(match):
+    hours, minutes, seconds, rest = map(int, match.groups())
+    return ((hours * 60 + minutes) * 60 + seconds) * 1000 + rest
+
+
+def stamp(value):
+    value = max(0, value)
+    return b"%02d:%02d:%02d,%03d" % (
+        value // 3600000,
+        value // 60000 % 60,
+        value // 1000 % 60,
+        value % 1000,
+    )
+
+
+def timing(line):
+    return b"-->" in line and len(STAMP.findall(line)) >= 2
+
+
+def cues(data):
+    """Start and end of every SRT cue. Working on bytes keeps the text encoding intact."""
+    return [
+        tuple(ms(m) for m in list(STAMP.finditer(line))[:2])
+        for line in data.splitlines()
+        if timing(line)
+    ]
+
+
+def shift(data, offsets):
+    moves = iter(offsets)
+    lines = []
+    for line in data.splitlines(keepends=True):
+        if timing(line):
+            by = next(moves)
+            line = STAMP.sub(lambda m, by=by: stamp(ms(m) + by), line, count=2)
+        lines.append(line)
+    return b"".join(lines)
+
+
+def distance(points, value):
+    i = bisect.bisect(points, value)
+    return min(abs(p - value) for p in points[max(0, i - 1) : i + 1])
+
+
+def place_cuts(times, speech, splits, offsets, reach=20):
+    """Move each backward jump to the cue where it fits the speech best.
+
+    LAPSE can cut a few cues early, which pushes them onto the lines before. Only a pause
+    between cues can absorb a backward jump, so overlap counts against a position. Forward
+    jumps leave no such trace and LAPSE places those better, so they stay where they are.
+    """
+    starts, ends = [s for s, _ in speech], [e for _, e in speech]
+
+    def miss(cue, by):
+        start, end = times[cue]
+        return min(1000, distance(starts, start + by)) + min(1000, distance(ends, end + by))
+
+    placed = []
+    for n, split in enumerate(splits):
+        before, after = offsets[n], offsets[n + 1]
+        if after >= before:
+            placed.append(split)
+            continue
+        first = max((placed[-1] if placed else 0) + 1, split - reach)
+        last = min(splits[n + 1] if n + 1 < len(splits) else len(times), split + reach)
+        cost = sum(miss(i, after) for i in range(first, last))
+        options = []
+        for i in range(first, last):
+            pause = times[i][0] - times[i - 1][1]
+            overlap = max(0, before - after - max(0, pause))
+            options.append((cost + overlap, abs(i - split), i))
+            cost += miss(i, before) - miss(i, after)
+        placed.append(min(options)[2])
+    return placed
+
+
+def measure(video, name, data, state, quick=False):
+    """Line a subtitle up against the sound. Returns the LAPSE report and the moved subtitle.
+
+    The video's own subtitle tracks are ignored. Many external files were extracted from
+    them, so they share the same mistakes and always look perfect. A quick run tries one
+    offset for the whole file. That is enough to rule out a wrong episode.
+    """
+    info = video.stat()
+    key = hashlib.sha256(f"{video}|{info.st_size}|{info.st_mtime_ns}".encode()).hexdigest()
+    # shortcut: speech files of deleted videos stay (about 10 KB each), prune if that adds up.
+    cache = state / "speech" / key[:32]
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder) / ("in" + Path(name).suffix.lower())
+        output = source.with_stem("out")
+        source.write_bytes(data)
+        result = subprocess.run(
+            ["nice", "-n", "10", "lapse", str(video), str(source), "--no-embedded", "--json"]
+            + ["nosplit"] * quick
+            + ["--threads", "2", "--no-backup", "--no-sidecar", "--output", str(output)],
+            env={**os.environ, "LAPSE_CACHE": str(cache)},
+            check=False,
+            capture_output=True,
+            timeout=3600,
+        )
+        # 2 is too few lines and 3 is an uncertain answer. Both come with a report.
+        if result.returncode not in (0, 2, 3):
+            lines = result.stderr.decode(errors="replace").split("\n")
+            raise Unreadable("".join([line for line in lines if line][-1:])[:200])
+        report = json.loads(result.stdout)
+        moved = output.read_bytes() if output.exists() else data
+    if report["verdict"] != "solid":
+        return report, None
+    if report["parts"] > 1 and report["ratio"] == 1 and source.suffix == ".srt":
+        times = cues(data)
+        speech = [
+            tuple(map(int, line.split()[:2]))
+            for file in cache.glob("*.spans")
+            for line in file.read_text().splitlines()[1:]
+        ]
+        if speech and len(times) == report["cues"]:
+            splits = place_cuts(times, speech, report["splits"], report["offsets"])
+            offsets = [report["offsets"][bisect.bisect_right(splits, i)] for i in range(len(times))]
+            moved = shift(data, offsets)
+    return report, moved
+
+
+def in_range(report, limit):
+    return report["ratio"] == 1 and all(abs(offset) <= limit for offset in report["offsets"])
+
+
+def in_sync(report, limit=CLOSE):
+    return report["verdict"] == "solid" and in_range(report, limit)
+
+
+def plausible(report):
+    return report["sigma"] >= PLAUSIBLE_SIGMA and in_range(report, PLAUSIBLE_MS)
+
+
+def describe(report):
+    parts = ", ".join(f"{offset / 1000:+.2f} s" for offset in report["offsets"])
+    drift = f", speed x{report['ratio']:.4f}" if report["ratio"] != 1 else ""
+    return parts + drift
+
+
+def language(video, sub):
+    return sub.name[len(video.stem) :].split(".")[1:2]
+
+
+def pairs(folder):
+    """Every video in a folder, and every external subtitle with the video it is named after."""
+    files = sorted(f for f in folder.iterdir() if f.is_file() and not f.name.startswith("."))
+    videos = sorted((f for f in files if f.suffix.lower() in VIDEOS), key=lambda f: -len(f.stem))
+    found = {}
+    for sub in files:
+        if sub.suffix.lower() in SUBTITLES and ".forced." not in sub.name.lower():
+            video = next((v for v in videos if sub.name.startswith(v.stem + ".")), None)
+            if video:
+                found[sub] = video
+    return videos, found
+
+
+class Bazarr:
+    def __init__(self, url, key):
+        self.url = url.rstrip("/") + "/api/"
+        self.key = key
+        self.http = urllib.request.build_opener(NoRedirect)
+
+    def api(self, endpoint, body=None, **params):
+        request = urllib.request.Request(
+            self.url + endpoint + "?" + urllib.parse.urlencode(params),
+            headers={"X-API-KEY": self.key},
+            data=None if body is None else urllib.parse.urlencode(body).encode(),
+        )
+        # Blacklisting answers only after Bazarr has searched for the next subtitle.
+        with self.http.open(request, timeout=600) as response:
+            return json.loads(response.read() or b"null")
+
+    def reject(self, video, sub):
+        """Blacklist the download behind this file. Bazarr deletes it and gets the next best."""
+        for series in self.api("series")["data"]:
+            if not video.is_relative_to(series["path"]):
+                continue
+            number = series["sonarrSeriesId"]
+            for episode in self.api("episodes", **{"seriesid[]": number})["data"]:
+                if episode["path"] != str(video):
+                    continue
+                history = self.api("episodes/history", episodeid=episode["sonarrEpisodeId"])
+                for entry in history["data"]:
+                    if entry["subtitles_path"] == str(sub) and entry["subs_id"]:
+                        self.api(
+                            "episodes/blacklist",
+                            {
+                                "seriesid": number,
+                                "episodeid": episode["sonarrEpisodeId"],
+                                "provider": entry["provider"],
+                                "subs_id": entry["subs_id"],
+                                "language": entry["language"]["code2"],
+                                "subtitles_path": str(sub),
+                            },
+                        )
+                        return True
+        return False
+
+
+class Checker:
+    def __init__(self, state, fix, bazarr=None, grace=0):
+        self.state, self.fix, self.bazarr, self.grace = state, fix, bazarr, grace
+        self.db = sqlite3.connect(state / "subtitles.db", timeout=60)
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS subtitles (path TEXT PRIMARY KEY, stamp TEXT,"
+            " status TEXT, detail TEXT, downloads INTEGER DEFAULT 0, checked REAL)"
+        )
+
+    def stamp(self, video, sub):
+        return "|".join(f"{f.stat().st_size}:{f.stat().st_mtime_ns}" for f in (video, sub))
+
+    def pending(self, video, sub):
+        if time.time() - max(video.stat().st_mtime, sub.stat().st_mtime) < self.grace:
+            return False
+        row = self.db.execute(
+            "SELECT stamp, status FROM subtitles WHERE path = ?", (str(sub),)
+        ).fetchone()
+        if not row or row[0] != self.stamp(video, sub):
+            return True
+        # Findings from check mode, or from before Bazarr was connected, are open work now.
+        return self.fix and (
+            row[1] in ("off", "wrong") or (row[1] == "unmatched" and self.bazarr is not None)
+        )
+
+    def record(self, video, sub, status, detail="", downloads=0):
+        mark = self.stamp(video, sub) if sub.exists() else ""
+        with self.db:
+            self.db.execute(
+                "INSERT INTO subtitles VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET"
+                " stamp = excluded.stamp, status = excluded.status, detail = excluded.detail,"
+                " downloads = downloads + excluded.downloads, checked = excluded.checked",
+                (str(sub), mark, status, detail, downloads, time.time()),
+            )
+        if status != "ok":
+            print("subtitle", status, json.dumps(sub.name), detail, flush=True)
+
+    def backup(self, sub):
+        return self.state / "replaced" / sub.relative_to(sub.anchor)
+
+    def replace(self, sub, data):
+        self.keep(sub)
+        partial = sub.with_name(f".{sub.name}.partial")
+        try:
+            partial.write_bytes(data)
+            shutil.copymode(sub, partial)
+            partial.replace(sub)
+        finally:
+            partial.unlink(missing_ok=True)
+
+    def keep(self, sub):
+        backup = self.backup(sub)
+        # The first copy is the original. Later repairs must not overwrite it.
+        if not backup.exists():
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(sub, backup)
+
+    def folder(self, folder):
+        videos, found = pairs(folder)
+        waiting = [sub for sub, video in found.items() if self.pending(video, sub)]
+        if not waiting:
+            return
+        # Read everything first. One wrong file can hold the text another episode needs.
+        texts = {sub: sub.read_bytes() for sub in found}
+        doubtful = []
+        for sub in waiting:
+            video = found[sub]
+            backup = self.backup(sub)
+            if backup.exists() and backup.read_bytes() == texts[sub]:
+                self.record(video, sub, "restored", "original put back by hand, left alone")
+                continue
+            try:
+                report, moved = measure(video, sub.name, texts[sub], self.state)
+            except (Unreadable, subprocess.TimeoutExpired) as error:
+                self.record(video, sub, "failed", str(error)[-200:])
+                continue
+            if in_sync(report):
+                self.record(video, sub, "ok")
+            elif moved is not None:
+                self.repair(video, sub, moved, describe(report))
+            elif plausible(report):
+                detail = f"seems right, speech too unclear to move it by {describe(report)}"
+                self.record(video, sub, "unsure", detail)
+            else:
+                doubtful.append(sub)
+        if not doubtful:
+            return
+        owners = {sub: self.owner(found[sub], sub, texts[sub], videos) for sub in doubtful}
+        for sub, owner in owners.items():
+            video = found[sub]
+            if owner is None:
+                self.record(video, sub, "suspect", "fits neither this video nor another one here")
+                continue
+            detail = f"belongs to {owner.stem}"
+            donor = self.donor(video, sub, found, texts, owners)
+            if donor:
+                text, name = donor
+                self.repair(video, sub, text, f"{detail}, right one was in {name}", "wrong")
+            else:
+                self.download(video, sub, detail)
+
+    def fit(self, video, name, data):
+        """The moved subtitle when it clearly belongs to this video."""
+        if measure(video, name, data, self.state, quick=True)[0]["sigma"] < PLAUSIBLE_SIGMA:
+            return None
+        return measure(video, name, data, self.state)[1]
+
+    def owner(self, video, sub, data, videos):
+        """The other video in the folder whose sound this subtitle clearly fits."""
+        for other in sorted(videos):
+            if other == video:
+                continue
+            try:
+                if self.fit(other, sub.name, data) is not None:
+                    return other
+            except (Unreadable, subprocess.TimeoutExpired):
+                continue
+        return None
+
+    def donor(self, video, sub, found, texts, owners):
+        for other, text in texts.items():
+            if (
+                other == sub
+                or other.suffix != sub.suffix
+                or language(found[other], other) != language(video, sub)
+                or found[other] == video
+                or owners.get(other, video) != video
+            ):
+                continue
+            moved = self.fit(video, other.name, text)
+            if moved is not None:
+                return moved, other.name
+        return None
+
+    def repair(self, video, sub, data, detail, finding="off"):
+        after = measure(video, sub.name, data, self.state)[0]
+        if not in_sync(after, SETTLED):
+            self.record(video, sub, "held", detail + ", but the result did not check out")
+        elif self.fix:
+            self.replace(sub, data)
+            self.record(video, sub, "fixed", detail)
+        else:
+            self.record(video, sub, finding, detail)
+
+    def download(self, video, sub, detail):
+        row = self.db.execute(
+            "SELECT downloads FROM subtitles WHERE path = ?", (str(sub),)
+        ).fetchone()
+        if not self.fix:
+            self.record(video, sub, "wrong", detail)
+        elif not self.bazarr:
+            self.record(video, sub, "unmatched", detail)
+        elif row and row[0] >= DOWNLOADS:
+            self.record(video, sub, "held", f"{detail}, {DOWNLOADS} downloads did not fit")
+        else:
+            self.keep(sub)
+            if self.bazarr.reject(video, sub):
+                self.record(video, sub, "requested", detail, 1)
+            else:
+                self.record(video, sub, "held", f"{detail}, Bazarr has no record of this file")
+
+
+def checker(cfg, state, grace=0):
+    bazarr = None
+    if cfg.bazarr_url:
+        bazarr = Bazarr(cfg.bazarr_url, cfg.bazarr_key_file.read_text().strip())
+    return Checker(state, cfg.fix, bazarr, grace)
+
+
+def scan(work, folders):
+    """Check folders one at a time. Yields whether each one could be processed."""
+    for folder in folders:
+        try:
+            with (work.state / "subtitles.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                work.folder(folder)
+            yield True
+        except Exception as error:  # noqa: BLE001 - one bad folder must not stop the others
+            print("subtitle check failed", json.dumps(str(folder)), type(error).__name__, error)
+            yield False
+
+
+def folders(library):
+    """Newest first, so a fresh download never waits behind the rest of the library."""
+    found = {}
+    for root in library:
+        for name, _, files in os.walk(root):
+            stamps = [
+                (Path(name) / file).stat().st_mtime
+                for file in files
+                if Path(file).suffix.lower() in SUBTITLES
+            ]
+            if stamps:
+                found[Path(name)] = max(stamps)
+    return sorted(found, key=found.get, reverse=True)
+
+
+def watch(cfg, state):
+    while True:
+        started = time.monotonic()
+        try:
+            work = checker(cfg, state, grace=120)
+            for _ in scan(work, folders(cfg.library)):
+                if time.monotonic() - started > RESCAN:
+                    break
+            else:
+                time.sleep(RESCAN)
+        except (OSError, sqlite3.Error) as error:
+            print("subtitle scan failed", type(error).__name__, flush=True)
+            time.sleep(RESCAN)
+
+
+def report(state):
+    file = state / "subtitles.db"
+    if not file.exists():
+        print("No subtitles checked yet")
+        return
+    with closing(sqlite3.connect(file)) as db:
+        for status, count in db.execute("SELECT status, count(*) FROM subtitles GROUP BY status"):
+            print(count, status)
+        rows = db.execute(
+            "SELECT status, path, detail FROM subtitles WHERE status != 'ok' ORDER BY status, path"
+        )
+        for status, name, detail in rows:
+            print(status, json.dumps(name), detail)

@@ -1,0 +1,313 @@
+"""Generated cues and a stand-in for LAPSE. The real binary runs when it is installed."""
+
+import json
+import os
+import random
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from splicarr import subtitles
+from splicarr.__main__ import main
+from splicarr.subtitles import Bazarr, Checker, cues, measure, pairs, place_cuts, shift
+
+
+def srt(times, text="Line"):
+    blocks = []
+    for n, (start, end) in enumerate(times, 1):
+        span = b" --> ".join(map(subtitles.stamp, (start, end)))
+        blocks.append(b"%d\r\n%s\r\n%s %d\r\n" % (n, span, text.encode("cp1252"), n))
+    return b"\r\n".join(blocks)
+
+
+def answer(*offsets, verdict="solid", sigma=12, ratio=1):
+    return {"verdict": verdict, "offsets": list(offsets), "sigma": sigma, "ratio": ratio}
+
+
+WRONG = answer(400000, verdict="nothing", sigma=3)
+
+
+class CutTests(unittest.TestCase):
+    def test_shift_keeps_text_and_encoding(self):
+        data = srt([(1000, 2000), (5000, 6000)], "Olé --> caf\xe9")
+        moved = shift(data, [500, -9000])
+        self.assertEqual(cues(moved), [(1500, 2500), (0, 0)])
+        self.assertEqual(
+            [x for x in moved.splitlines() if b"Ol" in x],
+            [x for x in data.splitlines() if b"Ol" in x],
+        )
+
+    def test_backward_jump_moves_to_the_pause(self):
+        # Two lines run on without a pause before the 2.4 second gap where the jump belongs.
+        speech = [(s, s + 1500) for s in range(0, 20000, 2000)]
+        speech += [(s, s + 1500) for s in range(20400, 40000, 2000)]
+        times = [
+            (s + (2000 if n >= 10 else 0), e + (2000 if n >= 10 else 0))
+            for n, (s, e) in enumerate(speech)
+        ]
+        self.assertEqual(place_cuts(times, speech, [8], [0, -2000]), [10])
+        self.assertEqual(place_cuts(times, speech, [10], [0, -2000]), [10])
+
+    def test_forward_jump_stays(self):
+        times = [(s, s + 1500) for s in range(0, 40000, 2000)]
+        self.assertEqual(place_cuts(times, times, [8], [0, 2000]), [8])
+
+
+class CheckerTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.state = self.root / "state"
+        self.season = self.root / "library/Show/Season 01"
+        self.state.mkdir()
+        self.season.mkdir(parents=True)
+        # Which (episode, text) pairs fit. Everything else is another episode's subtitle.
+        self.fits = {}
+        self.calls = 0
+        self.enterContext(patch.object(subtitles, "measure", self.measure))
+        self.output = self.enterContext(redirect_stdout(StringIO()))
+
+    def measure(self, video, name, data, state, quick=False):
+        self.calls += 1
+        report = self.fits.get((video.stem, data.decode().removeprefix("synced ")), WRONG)
+        if data.startswith(b"synced ") and report["verdict"] == "solid":
+            return answer(0), data
+        return report, b"synced " + data if report["verdict"] == "solid" else None
+
+    def add(self, episode, text, tag="en"):
+        (self.season / f"{episode}.mkv").touch()
+        sub = self.season / f"{episode}.{tag}.srt"
+        sub.write_text(text)
+        return sub
+
+    def rows(self, work):
+        return {
+            Path(name).name.split(".")[0]: status
+            for name, status in work.db.execute("SELECT path, status FROM subtitles")
+        }
+
+    def test_swapped_season_is_put_right(self):
+        one, two, three = (self.add(f"E{n}", text) for n, text in ((1, "b"), (2, "c"), (3, "c")))
+        self.fits = {("E2", "b"): answer(900), ("E3", "c"): answer(-400, 1200)}
+        check = Checker(self.state, fix=False)
+        check.folder(self.season)
+        self.assertEqual(self.rows(check), {"E1": "wrong", "E2": "wrong", "E3": "off"})
+        self.assertEqual([p.read_text() for p in (one, two, three)], ["b", "c", "c"])
+
+        fix = Checker(self.state, fix=True)
+        fix.folder(self.season)
+        self.assertEqual(self.rows(fix), {"E1": "unmatched", "E2": "fixed", "E3": "fixed"})
+        self.assertEqual([p.read_text() for p in (one, two, three)], ["b", "synced b", "synced c"])
+        self.assertEqual(fix.backup(two).read_text(), "c")
+        self.assertEqual(
+            {p.name for p in self.season.iterdir()},
+            {f"E{n}.{x}" for n in (1, 2, 3) for x in ("mkv", "en.srt")},
+        )
+
+    def test_finished_and_restored_files_are_left_alone(self):
+        sub = self.add("E1", "a")
+        self.fits = {("E1", "a"): answer(900)}
+        work = Checker(self.state, fix=True)
+        work.folder(self.season)
+        done = self.calls
+        work.folder(self.season)
+        self.assertEqual(self.calls, done)
+        lost = self.add("E2", "a")
+        work.folder(self.season)
+        self.assertEqual(self.rows(work), {"E1": "fixed", "E2": "unmatched"})
+        done = self.calls
+        work.folder(self.season)
+        self.assertEqual(self.calls, done)
+        lost.unlink()
+        sub.write_text("a")
+        os.utime(sub, (1, 1))
+        work.folder(self.season)
+        self.assertEqual(
+            (self.rows(work), sub.read_text()), ({"E1": "restored", "E2": "unmatched"}, "a")
+        )
+
+    def test_uncertain_answers_change_nothing(self):
+        subs = [self.add("E1", "weak"), self.add("E2", "lost"), self.add("E3", "bad")]
+        self.fits = {
+            ("E1", "weak"): answer(700, verdict="nothing", sigma=5),
+            ("E3", "bad"): answer(5000),
+        }
+        real = self.measure
+        with patch.object(
+            subtitles,
+            "measure",
+            lambda video, name, data, state, quick=False: (
+                (answer(900), data) if data == b"synced bad" else real(video, name, data, state)
+            ),
+        ):
+            work = Checker(self.state, fix=True)
+            work.folder(self.season)
+        self.assertEqual(self.rows(work), {"E1": "unsure", "E2": "suspect", "E3": "held"})
+        self.assertEqual([s.read_text() for s in subs], ["weak", "lost", "bad"])
+
+    def test_other_languages_never_donate(self):
+        self.add("E1", "b")
+        self.add("E2", "a", "pt")
+        self.fits = {("E2", "b"): answer(0), ("E1", "a"): answer(0)}
+        work = Checker(self.state, fix=True)
+        work.folder(self.season)
+        self.assertEqual(self.rows(work)["E1"], "unmatched")
+
+    def test_bazarr_is_asked_a_limited_number_of_times(self):
+        sub = self.add("E1", "b0")
+        (self.season / "E2.mkv").touch()
+        self.fits = {("E2", f"b{n}"): answer(0) for n in range(9)}
+
+        class Fake:
+            asked = 0
+
+            def reject(self, video, path):
+                Fake.asked += 1
+                path.write_text(f"b{Fake.asked}")
+                return True
+
+        work = Checker(self.state, fix=True, bazarr=Fake())
+        for _ in range(6):
+            work.folder(self.season)
+            os.utime(sub, (Fake.asked + 1, Fake.asked + 1))
+        self.assertEqual(Fake.asked, subtitles.DOWNLOADS)
+        self.assertEqual(self.rows(work), {"E1": "held"})
+        self.assertEqual(work.backup(sub).read_text(), "b0")
+
+    def test_pairs(self):
+        for name in (
+            "A.mkv",
+            "A - Extended.mkv",
+            "A.en.srt",
+            "A - Extended.en.hi.srt",
+            "A.en.forced.srt",
+            "B.en.srt",
+            ".A.en.srt",
+        ):
+            (self.season / name).touch()
+        self.assertEqual(
+            {s.name: v.name for s, v in pairs(self.season)[1].items()},
+            {"A.en.srt": "A.mkv", "A - Extended.en.hi.srt": "A - Extended.mkv"},
+        )
+
+
+class BazarrTests(unittest.TestCase):
+    def test_reject_blacklists_the_download(self):
+        posts = []
+        video, sub = "/tv/Show/S01/E1.mkv", "/tv/Show/S01/E1.en.srt"
+        data = {
+            "/api/series": [
+                {"path": "/tv/Other", "sonarrSeriesId": 1},
+                {"path": "/tv/Show", "sonarrSeriesId": 2},
+            ],
+            "/api/episodes": [{"path": video, "sonarrEpisodeId": 7}],
+            "/api/episodes/history": [
+                {"subtitles_path": sub, "subs_id": None},
+                {
+                    "subtitles_path": sub,
+                    "subs_id": "99",
+                    "provider": "example",
+                    "language": {"code2": "en"},
+                },
+            ],
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.reply(json.dumps({"data": data[urlsplit(self.path).path]}).encode())
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                posts.append((self.path.rstrip("?"), self.headers["X-API-KEY"], parse_qs(body)))
+                self.reply(b'""')
+
+            def reply(self, body):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        client = Bazarr(f"http://127.0.0.1:{server.server_port}", "key")
+        self.assertTrue(client.reject(Path(video), Path(sub)))
+        self.assertFalse(client.reject(Path(video), Path("/tv/Show/S01/E1.pt.srt")))
+        ((path, key, body),) = posts
+        self.assertEqual((path, key), ("/api/episodes/blacklist", "key"))
+        self.assertEqual((body["subs_id"], body["episodeid"]), (["99"], ["7"]))
+
+
+class CommandTests(unittest.TestCase):
+    def test_settings_and_folder_limits(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            for folder in ("state", "library", "elsewhere"):
+                (root / folder).mkdir()
+            env = {"STATE": str(root / "state"), "LIBRARY": str(root / "library")}
+            for mode, folder in (("off", "library"), ("fix", "elsewhere"), ("maybe", "library")):
+                with (
+                    patch.dict(os.environ, {**env, "SUBTITLES": mode}),
+                    patch("sys.argv", ["splicarr", "subtitles", str(root / folder)]),
+                    self.assertRaises(ValueError),
+                ):
+                    main()
+
+
+@unittest.skipUnless(shutil.which("lapse") and shutil.which("ffmpeg"), "needs LAPSE")
+class LapseTests(unittest.TestCase):
+    """The real binary against generated speech."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    def ffmpeg(self, *args):
+        subprocess.run(["ffmpeg", "-v", "error", *map(str, args)], check=True)
+
+    def test_a_late_second_half_is_repaired(self):
+        words = ("quick", "brown", "fox", "jumps", "over", "lazy", "dog", "near", "old", "river")
+        rng = random.Random(1)
+        times, inputs, clock = [], [], 3000
+        for n in range(120):
+            text = " ".join(rng.sample(words, rng.randint(3, 9)))
+            inputs.append(f"flite=text='{text}',adelay={rng.randint(300, 2600)}[a{n}]")
+        for n, graph in enumerate(inputs):
+            pause = int(graph.split("adelay=")[1].split("[")[0])
+            piece = self.root / f"{n:03}.wav"
+            self.ffmpeg("-filter_complex", graph.replace(f"[a{n}]", ""), "-ar", 16000, piece)
+            size = (piece.stat().st_size - 78) // 32
+            times.append((clock + pause, clock + size))
+            clock += size
+        names = "".join(f"file '{n:03}.wav'\n" for n in range(len(inputs)))
+        (self.root / "list").write_text(names)
+        video = self.root / "a.mkv"
+        self.ffmpeg("-f", "concat", "-i", self.root / "list", "-af", "adelay=3000", video)
+        late = shift(srt(times), [500 + 2500 * (n >= 70) for n in range(120)])
+        report, moved = measure(video, "a.en.srt", late, self.root)
+        self.assertEqual((report["verdict"], report["parts"]), ("solid", 2))
+        errors = [a[0] - b[0] for a, b in zip(cues(moved), times, strict=True)]
+        self.assertLess(max(map(abs, errors)), 300)
+
+    def test_no_speech_is_reported(self):
+        self.ffmpeg("-f", "lavfi", "-i", "sine=d=60", self.root / "a.mkv")
+        data = srt([(s, s + 1500) for s in range(1000, 50000, 2500)])
+        with self.assertRaisesRegex(subtitles.Unreadable, "No speech"):
+            measure(self.root / "a.mkv", "a.en.srt", data, self.root)
+
+
+if __name__ == "__main__":
+    unittest.main()

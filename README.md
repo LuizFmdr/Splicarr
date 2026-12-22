@@ -46,6 +46,31 @@ docker run -d --name splicarr \
 
 The web UI saves configuration, including API keys in plain text, in `/state/private/settings.json`. Protect state and backups. The browser receives no saved keys. Changing an app URL requires re-entering its key. Explicit environment variables override saved values and lock the corresponding controls. For connections configured by environment, provide the key files described below. Removing a connection leaves job records in place.
 
+## Subtitle check
+
+Splicarr can also check the external subtitles in your library against the sound of their videos. This part is off by default and separate from disc processing. It works with subtitles from [Bazarr](https://www.bazarr.media/) or any other source.
+
+| Finding | What **fix** mode does |
+| --- | --- |
+| Shifted, drifting, or off from some point onward | Moves the lines with [LAPSE](https://github.com/Schwponaco-org/lapse). When the subtitle has to jump back, Splicarr picks the pause where the jump fits, because LAPSE can cut a few lines early. |
+| Belongs to another episode | Looks for the right subtitle among the other episodes in the folder and puts it in place. If none fits, it asks Bazarr to blacklist the download and get another one, up to three times. |
+| Unclear | Nothing. The file is listed for you to look at. |
+
+A subtitle counts as wrong only when it clearly matches a different video in the same folder. Every repaired subtitle is measured again and dropped unless it lands within 0.3 seconds. The first original of each file is kept under `/state/replaced`. Put it back by hand and Splicarr leaves that file alone.
+
+Subtitle tracks inside the video are ignored on purpose. Many external files are extracted from them and share their mistakes.
+
+Set `SUBTITLES=check` first, mount the library at the same paths Bazarr uses and read the report. Use `fix` with a writable library mount once you agree with it. With `fix` on, turn off automatic synchronization in Bazarr so that only one tool moves the lines.
+
+```sh
+docker exec splicarr python3 -m splicarr subtitles
+docker exec splicarr python3 -m splicarr subtitles "/tv/Example Show/Season 01"
+```
+
+The first command prints the findings. The second checks one folder now. Splicarr looks for new files about every 10 minutes and starts with the newest. The first pass reads the audio of every video that has an external subtitle, so a large library can take days. Results show on the command line only.
+
+Statuses are `ok`, `off` (would be moved), `wrong` (another episode), `unmatched` (another episode, no replacement here and no Bazarr set), `fixed`, `requested` (waiting for Bazarr), `unsure` (seems right, speech too unclear to move it), `suspect` (fits no video in the folder), `held` (a repair did not check out or Bazarr could not help), `restored` and `failed`. Shows with constant music, laughter or little dialogue often end up `unsure`. Forced subtitles are skipped. Two languages are never mixed.
+
 ## Command-line dry run
 
 Build locally with Docker. Prepare separate private directories for state, keys and staging outside the source tree. Give the worker read access to the downloads and keys, and write access to staging and state. Use the same UID/GID as the importing apps where practical. The image defaults to 1000:1000.
@@ -86,6 +111,9 @@ For continuous monitoring, replace `--rm --name splicarr-check` with `-d --name 
 | `SONARR_STAGE`, `RADARR_STAGE` | value of `STAGE` | Where each importing app sees the worker's staging directory. |
 | `SONARR_CLIENTS`, `RADARR_CLIENTS` | all | Optional comma-separated exact names from the queue's downloadClient field. |
 | `DRY_RUN` | `true` | Only `false` enables remux and import. |
+| `SUBTITLES` | `off` | `check` reports subtitle problems, `fix` repairs them. Independent of `DRY_RUN`. |
+| `LIBRARY` | `/library` | Library directories for the subtitle check, separated by colons. |
+| `BAZARR_URL`, `BAZARR_KEY_FILE` | empty, `/keys/bazarr` | Optional. Lets `fix` replace a wrong download. Bazarr must see the library at the same paths. |
 | `POLL_SECONDS` | 90 | Time between polls, at least 10 seconds. One worker processes jobs serially. |
 | `GRACE_SECONDS` | 120 | Live delay after first seeing completion, giving native import a chance. |
 | `RESERVE_GIB` | 20 | Extra free space required beyond 115% of the selected clips' total size. |
@@ -124,4 +152,4 @@ See the [release checklist](RELEASE.md) for integration tests, image distributio
 
 Copyright © 2026 LuizFmdr and Splicarr contributors.
 
-Splicarr is licensed under the [GNU General Public License, version 3](LICENSE). It comes without warranty. External tools, including MKVToolNix and FFmpeg, retain their respective licenses.
+Splicarr is licensed under the [GNU General Public License, version 3](LICENSE). It comes without warranty. External tools, including MKVToolNix, FFmpeg and LAPSE, retain their respective licenses.

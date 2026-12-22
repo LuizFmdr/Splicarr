@@ -30,6 +30,14 @@ class Settings:
     reserve: int
 
 
+@dataclass(frozen=True)
+class Subtitles:
+    library: tuple[Path, ...]
+    fix: bool
+    bazarr_url: str
+    bazarr_key_file: Path
+
+
 def path(key, default, values=os.environ):
     value = Path(values.get(key, default))
     if not value.is_absolute() or ".." in value.parts or value == Path(value.anchor):
@@ -69,6 +77,26 @@ def options(prefs):
             }
         )
     return {key: os.getenv(key, prefs.get(key, default)) for key, default in defaults.items()}
+
+
+def subtitles():
+    """Subtitle checks are set by environment only. None means they are off."""
+    mode = os.getenv("SUBTITLES", "off").lower()
+    if mode not in ("off", "check", "fix"):
+        raise ValueError("SUBTITLES must be off, check or fix")
+    if mode == "off":
+        return None
+    library = tuple(
+        path("LIBRARY", "/library", {"LIBRARY": part})
+        for part in os.getenv("LIBRARY", "/library").split(":")
+    )
+    for root in library:
+        if not root.is_dir():
+            raise ValueError(f"Missing LIBRARY directory {root}")
+    url = os.getenv("BAZARR_URL", "").strip()
+    if url and urlsplit(url).scheme not in ("http", "https"):
+        raise ValueError("Invalid BAZARR_URL")
+    return Subtitles(library, mode == "fix", url, path("BAZARR_KEY_FILE", "/keys/bazarr"))
 
 
 def settings(prefs=None, *, allow_empty=False):
