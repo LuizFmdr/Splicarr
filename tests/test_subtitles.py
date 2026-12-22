@@ -95,6 +95,11 @@ class CheckerTests(unittest.TestCase):
         sub.write_text(text)
         return sub
 
+    def test_a_dead_link_does_not_stop_the_scan(self):
+        self.add("E1", "one")
+        (self.season / "E2.en.srt").symlink_to(self.root / "gone.srt")
+        self.assertEqual(subtitles.folders([self.root / "library"]), [self.season])
+
     def rows(self, work):
         return {
             Path(name).name.split(".")[0]: status
