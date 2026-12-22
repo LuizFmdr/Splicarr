@@ -465,7 +465,7 @@ class Checker:
             return
         # Read everything first. One wrong file can hold the text another episode needs.
         contents = {sub: sub.read_bytes() for sub in found}
-        doubtful, misplaced = [], set()
+        doubtful = []
         for sub in waiting:
             video = found[sub]
             backup = self.backup(sub)
@@ -486,22 +486,21 @@ class Checker:
                 and (status := self.ask_whisper(video, sub, found, contents)) != "unsure"
             ):
                 if status == "wrong":
-                    doubtful.append(sub)
-                    misplaced.add(sub)
+                    # The transcript was compared with the whole folder already.
+                    detail = "another episode, and no subtitle in this folder has the words"
+                    self.download(video, sub, detail)
             elif plausible(report):
                 detail = f"seems right, speech too unclear to move it by {describe(report)}"
                 self.record(video, sub, "unsure", detail)
             else:
                 doubtful.append(sub)
-        if not doubtful:
-            return
         owners = {sub: self.owner(found[sub], sub, contents[sub], videos) for sub in doubtful}
         for sub, owner in owners.items():
             video = found[sub]
-            if owner is None and sub not in misplaced:
+            if owner is None:
                 self.record(video, sub, "suspect", "no clear match here or with another video")
                 continue
-            detail = f"belongs to {owner.stem if owner else 'no video in this folder'}"
+            detail = f"belongs to {owner.stem}"
             donor = self.donor(video, sub, found, contents, owners)
             if donor:
                 text, name = donor
