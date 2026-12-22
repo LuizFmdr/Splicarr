@@ -193,3 +193,34 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(len(self.request("/api/state")["jobs"]), 2)
             (self.state / "requests/sonarr-a.json").unlink()
             self.assertEqual(len(self.request("/api/state")["jobs"]), 1)
+
+    def test_choose_accepts_only_offered_playlists(self):
+        self.request("/api/settings", {"revision": 0, "changes": self.app})
+        targets = [{"name": f"Show - S01E0{n}", "target": 5, "episode": n} for n in (1, 2)]
+        cuts = [{"playlist": f"/downloads/{n}", "seconds": 60, "clips": 1} for n in "ab"]
+        offered = {"targets": targets, "playlists": cuts}
+        held = {"id": "sonarr-a", "status": "review", "label": "Example", "choices": offered}
+        (self.state / "sonarr.preview.json").write_text(json.dumps([held]))
+        shown = self.request("/api/state")["jobs"][0]["choices"]
+        self.assertEqual(shown["names"], ["Show - S01E01", "Show - S01E02"])
+        self.assertNotIn("episode", json.dumps(shown))
+        first, second = shown["names"]
+        body = {"id": "sonarr-a", "action": "choose", "items": []}
+        for picks in (
+            None,
+            {},
+            {first: "/etc/passwd"},
+            {first: ["/downloads/a"]},
+            {"Other": "/downloads/a"},
+            {first: "/downloads/a", second: "/downloads/a"},
+        ):
+            self.request("/api/jobs", {**body, "picks": picks}, expected=400)
+        self.assertFalse((self.state / "requests").exists())
+        self.request("/api/jobs", {**body, "picks": {second: "/downloads/a"}})
+        saved = json.loads((self.state / "requests/sonarr-a.json").read_text())
+        self.assertEqual(saved["items"], [{**targets[1], "playlist": "/downloads/a"}])
+        self.assertEqual(saved["choices"], offered)
+        with patch.dict(os.environ, {"DRY_RUN": "false"}):
+            job = self.request("/api/state")["jobs"][0]
+        self.assertEqual(job["request"], "choose")
+        self.assertEqual(job["choices"]["picks"], {second: "/downloads/a"})

@@ -9,6 +9,8 @@ from pathlib import Path
 class Review(Exception):
     """Do not attempt automatic import."""
 
+    choices = None  # What the user can pick from when only the match is unclear.
+
 
 class Later(Exception):
     """Nothing is wrong with the release. Try again at the next poll."""
@@ -88,6 +90,26 @@ def titles(disc):
             result.setdefault(items, path)
     require(result, "no readable playlists")
     return result
+
+
+def choices(targets, discs, runtime=None):
+    """List every distinct cut. Skip playlists that automatic matching cannot read."""
+    found = []
+    for disc in discs:
+        seen = set()
+        for path in sorted((disc / "PLAYLIST").glob("*.mpls")):
+            try:
+                items = parse(path)
+            except Review:
+                continue
+            if length(items) > 60 and items not in seen:
+                seen.add(items)
+                found.append(
+                    {"playlist": str(path), "seconds": round(length(items)), "clips": len(items)}
+                )
+    if runtime:
+        found.sort(key=lambda cut: abs(cut["seconds"] - runtime * 60))
+    return {"targets": targets, "playlists": found} if targets and found else None
 
 
 def movie(disc, runtime):

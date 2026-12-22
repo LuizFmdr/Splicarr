@@ -170,6 +170,7 @@ function popup(title, body, actions = "") {
 const actions = {
   approve: ["check", "Approve", "Approved"],
   retry: ["refresh", "Retry", "Requested"],
+  choose: ["check", "Choose", "Chosen"],
 };
 function action(j) {
   const name =
@@ -179,24 +180,83 @@ function action(j) {
         ? "retry"
         : "";
   if (!name) return "";
+  return actionButton(j, name);
+}
+function actionButton(j, name) {
   const [ico, label, sent] = actions[name];
+  const active = j.request === name;
   return (
     '<button class="btn" data-act="' +
     name +
     '" aria-label="' +
-    esc((j.request ? sent : label) + " " + j.label) +
+    esc((active ? sent : label) + " " + j.label) +
     '"' +
-    (j.request ? " disabled" : "") +
+    (j.request && name !== "choose" ? " disabled" : "") +
     ">" +
     icon(ico) +
-    (j.request ? sent : label) +
+    (active ? sent : label) +
     "</button>"
   );
 }
+const clock = (s) =>
+  [s / 3600, (s / 60) % 60, s % 60].map((n) => String(Math.floor(n)).padStart(2, "0")).join(":");
+function picker(j) {
+  const { names, playlists, picks } = j.choices;
+  return (
+    '<div class="detail"><strong>Choose playlists</strong><p>Compare the lengths with your disc. Titles left empty are not imported.</p></div>' +
+    names
+      .map(
+        (name) =>
+          '<label class="field"><span>' +
+          esc(name) +
+          '</span><select data-pick="' +
+          esc(name) +
+          '"><option value="">Not selected</option>' +
+          playlists
+            .map((p) => {
+              const [disc, file] = p.playlist.split("/BDMV/PLAYLIST/");
+              return (
+                '<option value="' +
+                esc(p.playlist) +
+                '"' +
+                (picks[name] === p.playlist ? " selected" : "") +
+                ">" +
+                esc(clock(p.seconds) + " · " + file + " · " + disc.split("/").pop()) +
+                " · " +
+                p.clips +
+                (p.clips === 1 ? " clip" : " clips") +
+                "</option>"
+              );
+            })
+            .join("") +
+          "</select></label>",
+      )
+      .join("") +
+    '<p id="pick-result" class="warn" role="status"></p>'
+  );
+}
 async function act(j, button) {
+  const choosing = button.dataset.act === "choose";
+  const picks = {};
+  if (choosing) {
+    for (const el of modal.querySelectorAll("[data-pick]"))
+      if (el.value) picks[el.dataset.pick] = el.value;
+    const used = Object.values(picks);
+    if (!used.length || new Set(used).size < used.length) {
+      $("#pick-result").textContent = used.length
+        ? "Choose a different playlist for each episode."
+        : "Choose at least one playlist.";
+      return;
+    }
+  }
   button.disabled = true;
   try {
-    const r = await api("jobs", { id: j.id, action: button.dataset.act, items: j.items });
+    const r = await api("jobs", {
+      id: j.id,
+      action: button.dataset.act,
+      items: j.items,
+      ...(choosing && { picks }),
+    });
     if (modal.open) modal.close();
     await load();
     message(r.message);
@@ -234,6 +294,7 @@ function detail(j) {
             "</div>",
         )
         .join("") +
+      (j.choices ? picker(j) : "") +
       (j.status === "review"
         ? j.preview
           ? "<p>Dry runs check this release again at every poll.</p>"
@@ -241,10 +302,11 @@ function detail(j) {
         : j.status === "planned"
           ? "<p>Approve this exact plan to run it once Dry Run is off.</p>"
           : ""),
-    '<span class="push"></span><button class="btn" data-close>Close</button>' + action(j),
+    '<span class="push"></span><button class="btn" data-close>Close</button>' +
+      action(j) +
+      (j.choices ? actionButton(j, "choose") : ""),
   );
-  const button = modal.querySelector("[data-act]");
-  if (button) button.onclick = () => act(j, button);
+  modal.querySelectorAll("[data-act]").forEach((el) => (el.onclick = () => act(j, el)));
 }
 const badges = {
   review: ["review", "warn", "Review"],
@@ -345,7 +407,16 @@ function rows() {
           '</td><td class="time muted">' +
           when(j.updated) +
           '</td><td class="' + (page === "review" ? "actions" : "") + '">' +
-          (page === "review" ? '<span data-row="' + n + '">' + action(j) + "</span>" : "") +
+          (page !== "review"
+            ? ""
+            : j.choices
+              ? '<button class="btn" data-job="' +
+                n +
+                '">' +
+                icon("check") +
+                (j.request === "choose" ? "Chosen" : "Choose") +
+                "</button>"
+              : '<span data-row="' + n + '">' + action(j) + "</span>") +
           '<button data-job="' +
           n +
           '" aria-label="View release details">' +

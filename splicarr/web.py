@@ -51,12 +51,17 @@ def jobs(cfg):
             for job in (data if dry else [data]) if data else []:
                 request = load(cfg.state / "requests" / (job["id"] + ".json"))[0] or {}
                 action = request.get("action")
-                approved = dry and action == "approve"
-                if job["status"] == "ignored" or dry and not (cfg.dry_run or approved):
+                if action not in (("approve", "choose") if dry else ("retry", "choose")):
+                    request, action = {}, None
+                live = (cfg.state / (job["id"] + ".json")).exists()
+                # Decisions made during a dry run stay visible until the worker takes them.
+                if job["status"] == "ignored" or dry and not (cfg.dry_run or action and not live):
                     continue
+                choices = job.get("choices") if job["status"] == "review" else None
+                picks = request.get("items") or job.get("picks") or []
                 yield {
                     "id": job["id"],
-                    "request": action if approved or not dry and action == "retry" else None,
+                    "request": action,
                     "app": name,
                     "preview": dry,
                     "updated": updated,
@@ -64,6 +69,12 @@ def jobs(cfg):
                     "label": job["label"],
                     "reason": job.get("reason", ""),
                     "items": [shown(i) for i in job.get("items", [])],
+                    "choices": choices
+                    and {
+                        "names": [t["name"] for t in choices["targets"]],
+                        "playlists": choices["playlists"],
+                        "picks": {i["name"]: i["playlist"] for i in picks},
+                    },
                 }
 
 
@@ -157,25 +168,53 @@ def change(body, test=False):
 def act(body):
     """Leave a request for the worker, which owns the job records."""
     cfg = settings(allow_empty=True)
-    action = body.get("action") if isinstance(body, dict) else None
-    wanted = {"approve": (True, "planned"), "retry": (False, "review")}.get(str(action))
-    listed = [j for j in jobs(cfg) if (j["preview"], j["status"]) == wanted]
-    job = next((j for j in listed if j["id"] == body.get("id")), None)
-    if not job or job["items"] != body.get("items"):
+    body = body if isinstance(body, dict) else {}
+    action = body.get("action")
+
+    def allowed(job):
+        if action == "choose":
+            return job["choices"]
+        wanted = {"approve": (True, "planned"), "retry": (False, "review")}.get(str(action))
+        return (job["preview"], job["status"]) == wanted
+
+    job = next((j for j in jobs(cfg) if j["id"] == body.get("id") and allowed(j)), None)
+    record = {}
+    if job:
+        # Read the full record again. The browser never gets its internal IDs.
+        file = job["app"] + ".preview.json" if job["preview"] else job["id"] + ".json"
+        data = load(cfg.state / file)[0] or []
+        record = next(
+            (r for r in (data if job["preview"] else [data]) if r and r["id"] == job["id"]), {}
+        )
+    if not record or [shown(i) for i in record.get("items", [])] != body.get("items"):
         raise ValueError("This release changed. Refresh and check it again.")
     request = {"action": action}
     if action == "approve":
-        plans = load(cfg.state / (job["app"] + ".preview.json"))[0] or []
-        plan = next((p for p in plans if p["id"] == job["id"]), {}).get("items", [])
-        if [shown(i) for i in plan] != body["items"]:
-            raise ValueError("This release changed. Refresh and check it again.")
-        request["items"] = plan
+        request["items"] = record["items"]
+    if action == "choose":
+        request.update(choices=record.get("choices"), items=chosen(record, body.get("picks")))
     folder = cfg.state / "requests"
     folder.mkdir(mode=0o750, exist_ok=True)
     save(folder / (job["id"] + ".json"), request)
-    done = "Approved." if action == "approve" else "Retry requested."
+    done = {"approve": "Approved.", "retry": "Retry requested.", "choose": "Playlist chosen."}
     when = "when Dry Run is off" if cfg.dry_run else "at the next poll"
-    return {"message": f"{done} It runs {when}."}
+    return {"message": f"{done[action]} It runs {when}."}
+
+
+def chosen(record, picks):
+    """Turn {name: playlist} into plan items, using only what the worker offered."""
+    offered = record.get("choices") or {"targets": [], "playlists": []}
+    names = [t["name"] for t in offered["targets"]]
+    playlists = [p["playlist"] for p in offered["playlists"]]
+    if (
+        not isinstance(picks, dict)
+        or not picks
+        or any(name not in names or playlist not in playlists for name, playlist in picks.items())
+    ):
+        raise ValueError("Choose a listed playlist.")
+    if len(set(picks.values())) != len(picks):
+        raise ValueError("Choose a different playlist for each episode.")
+    return [{**t, "playlist": picks[t["name"]]} for t in offered["targets"] if t["name"] in picks]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -232,7 +271,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {})
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 32768:
+            if not 0 < length <= 1_000_000:
                 raise ValueError("Invalid request length")
             body = json.loads(self.rfile.read(length))
             if self.path == "/api/test":

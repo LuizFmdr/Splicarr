@@ -48,6 +48,16 @@ class Tests(unittest.TestCase):
         with self.assertRaises(disc.Review):
             disc.movie(self.bd, 100)
 
+    def test_choices_skip_unreadable_playlists_and_repeated_cuts(self):
+        make_pl(self.bd, 1, (1, 3000))
+        close = make_pl(self.bd, 2, (2, 5900))
+        make_pl(self.bd, 3, (2, 5900))
+        make_pl(self.bd, 4, (3, 30))
+        make_pl(self.bd, 5, (4, 6000)).write_bytes(b"MPLS")
+        found = disc.choices([{"name": "Film"}], [self.bd], 100)["playlists"]
+        self.assertEqual([c["seconds"] for c in found], [5900, 3000])
+        self.assertEqual(found[0], {"playlist": str(close), "seconds": 5900, "clips": 1})
+
     def test_episode_order_and_mismatch(self):
         first = make_pl(self.bd, 20, (7, 1400))
         second = make_pl(self.bd, 10, (3, 1390))

@@ -63,16 +63,16 @@ def locate(rows, remote, local):
     return mapped
 
 
-def plan(app, rows, cfg):
+def plan(app, rows, cfg, picks=None):
     root = locate(rows, app.endpoint.downloads, cfg.downloads)
     require(root.suffix.lower() != ".iso", "ISO requires review")
-    if not root.is_dir():
-        return []
-    discs = discover(root)
+    discs = discover(root) if root.is_dir() else []
+    require(discs or not picks, "disc left the download")
     if not discs:
         return []
-    items = app.plan(rows, discs, root)
+    items = picks or app.plan(rows, discs, root)
     for item in items:
+        require(Path(item["playlist"]).parents[1] in discs, "playlist left the download")
         check_source(Path(item["playlist"]))
     return items
 
@@ -184,6 +184,8 @@ def adopt(job, items, folder):
     job["items"] = done + [next((o for o in staged if match(o) == i), i) for i in items]
     job["status"] = "active"
     job.pop("replan", None)
+    if "picks" not in job:
+        job.pop("choices", None)
     keep = {i.get("output") for i in pending(job)}
     require(folder.resolve() == folder, "invalid staging directory")
     for file in folder.glob("*"):
@@ -198,7 +200,7 @@ def process(app, job, rows, cfg, persist, heartbeat):
             publish(app, job, item, cfg, persist, heartbeat)
     if "items" not in job or pending(job):
         check_queue(app, job, rows)
-        items = plan(app, rows, cfg)
+        items = plan(app, rows, cfg, job.get("picks"))
         if "items" not in job or job.get("replan"):
             adopt(job, items, folder)
             approved = job.pop("approved", None)
@@ -210,7 +212,7 @@ def process(app, job, rows, cfg, persist, heartbeat):
             publish(app, job, item, cfg, persist, heartbeat)
             for key in ("reason", "since", "errors"):
                 job.pop(key, None)
-    for key in ("reason", "since", "errors", "replan", "approved"):
+    for key in ("reason", "since", "errors", "replan", "approved", "picks", "choices"):
         job.pop(key, None)
     job["status"] = "complete" if job["items"] else "ignored"
     persist()
@@ -236,12 +238,13 @@ def apply_requests(app, jobs, groups, cfg):
         key = file.stem
         request = json.loads(file.read_text())
         job = jobs.get(key)
-        approve = request["action"] == "approve"
-        if approve and (not job or job["status"] in ("complete", "ignored")):
+        action = request["action"]
+        decided = action in ("approve", "choose")
+        if decided and (not job or job["status"] in ("complete", "ignored")):
             if key not in tokens:
                 continue
             job = record(app, tokens[key], groups[tokens[key]])
-        if job and (job["status"] == "review" or approve and job["status"] == "waiting"):
+        if job and (job["status"] == "review" or decided and job["status"] == "waiting"):
             sent = [i for i in pending(job) if i.get("submitting")]
             # Never send a file again while an earlier import might still be copying it.
             if sent and app.importing():
@@ -254,8 +257,13 @@ def apply_requests(app, jobs, groups, cfg):
             if key in tokens:
                 job["identity"] = identity(groups[tokens[key]], app)
             job.update(status="active", replan=True)
-            if approve:
+            if decided:
+                for field in ("picks", "choices"):
+                    job.pop(field, None)
+            if action == "approve":
                 job["approved"] = request["items"]
+            if action == "choose":
+                job.update(picks=request["items"], choices=request["choices"])
             jobs[key] = job
             save(cfg.state / (key + ".json"), job)
         file.unlink()
@@ -273,7 +281,7 @@ def preview(app, groups, cfg):
                 continue
             job.update(status="planned", items=items)
         except Review as error:
-            job.update(status="review", reason=str(error))
+            job.update(status="review", reason=str(error), choices=error.choices)
         report.append(job)
     save(cfg.state / (app.app + ".preview.json"), report)
     return report
@@ -324,6 +332,8 @@ def poll(app, cfg, heartbeat):
             process(app, job, rows, cfg, persist, heartbeat)
         except Review as error:
             job.update(status="review", reason=str(error))
+            if error.choices:
+                job["choices"] = error.choices
             persist()
         except Later as delay:
             expired = time.time() - job.setdefault("since", time.time()) > PATIENCE

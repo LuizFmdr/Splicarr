@@ -432,6 +432,7 @@ legend {
 .field small {
   grid-column: 2;
 }
+.field select,
 .field input:not([type="checkbox"]) {
   padding: 8px 10px;
   width: 100%;
@@ -467,6 +468,7 @@ dialog::backdrop {
   overflow-wrap: anywhere;
 }
 dialog h2 {
+  overflow-wrap: anywhere;
   background: var(--bar);
   padding: 16px 22px;
   display: flex;
@@ -615,7 +617,7 @@ dd {
     padding: 5px 8px;
   }
   .optional,
-  .actions [data-job],
+  .actions [data-job]:not(.btn),
   td .app span {
     display: none;
   }

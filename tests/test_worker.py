@@ -337,6 +337,87 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(self.job()["items"][0]["playlist"].endswith("00002.mpls"))
         self.assertFalse(self.posts)
 
+    def choose(self, held, number):
+        offered = held["choices"]
+        path = next(
+            p["playlist"] for p in offered["playlists"] if p["playlist"].endswith(f"{number}.mpls")
+        )
+        items = [{**offered["targets"][0], "playlist": path}]
+        self.request("choose", items=items, choices=offered)
+
+    def test_chosen_playlist_settles_an_ambiguous_match(self):
+        make_pl(self.bd, 2, (2, 5999))
+        make_clip(self.bd, 2)
+        self.start()
+        self.assertEqual(len(self.job()["choices"]["playlists"]), 2)
+        self.choose(self.job(), 2)
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertTrue(self.convert.call_args.args[0].name.endswith("2.mpls"))
+        self.assertNotIn("choices", self.job())
+
+    def test_another_choice_discards_the_staged_file(self):
+        make_pl(self.bd, 2, (2, 5999))
+        make_clip(self.bd, 2)
+        self.start()
+        self.choose(self.job(), 2)
+
+        def failed(endpoint, *args, **kwargs):
+            if endpoint == "command/3":
+                return {"status": "failed"}
+            return self.api(endpoint, *args, **kwargs)
+
+        self.app.api.side_effect = failed
+        self.poll()
+        self.assertIn("command failed", self.job()["reason"])
+        self.app.api.side_effect = self.api
+        self.choose(self.job(), 1)
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertEqual(
+            [c.args[0].name for c in self.convert.call_args_list], ["00002.mpls", "00001.mpls"]
+        )
+
+    def test_choice_made_in_a_dry_run_waits_for_live_mode(self):
+        make_pl(self.bd, 2, (2, 5999))
+        self.rows.append(self.row)
+        dry = replace(self.cfg, dry_run=True)
+        self.choose(worker.poll(self.app, dry, Mock())[0], 1)
+        worker.poll(self.app, dry, Mock())
+        self.assertFalse(self.posts)
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+
+    def test_choice_must_stay_inside_the_download(self):
+        other = make_pl(self.cfg.downloads / "Other" / "BDMV", 1, (1, 6000))
+        make_pl(self.bd, 2, (2, 5999))
+        self.start()
+        held = self.job()
+        item = {**held["choices"]["targets"][0], "playlist": str(other)}
+        self.request("choose", items=[item], choices=held["choices"])
+        self.poll()
+        self.assertIn("left the download", self.job()["reason"])
+        self.convert.assert_not_called()
+
+    def test_episode_choices_cover_the_release_only(self):
+        make_pl(self.bd, 2, (2, 5999))
+        series = {"title": "Series", "runtime": 100, "seriesType": "standard"}
+        catalog = [
+            {"id": 10 * s + n, "episodeNumber": n, "seasonNumber": s, "hasFile": n == 3}
+            for s in (1, 2)
+            for n in (1, 2, 3)
+        ]
+        for title, episode, names in (
+            ("Series.S01E01", 11, ["S01E01"]),
+            ("Series.S01", 11, ["S01E01", "S01E02"]),
+        ):
+            row = dict(self.row, title=title, seriesId=2, seasonNumber=1, episodeId=episode)
+            self.tv.api = Mock(side_effect=[series, catalog])
+            with self.subTest(title=title), self.assertRaises(worker.Review) as held:
+                worker.plan(self.tv, [row], self.cfg)
+            targets = held.exception.choices["targets"]
+            self.assertEqual([t["name"][-6:] for t in targets], names)
+
     def test_retry_matches_again(self):
         extra = make_pl(self.bd, 2, (2, 5999))
         self.start()
