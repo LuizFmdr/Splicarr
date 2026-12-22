@@ -8,8 +8,10 @@ from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
 
+from splicarr.arr import Arr
 from splicarr.config import settings
 from splicarr.web import Server
+from splicarr.worker import ticket
 
 
 class InterfaceTests(unittest.TestCase):
@@ -23,6 +25,10 @@ class InterfaceTests(unittest.TestCase):
             env[key] = str(root / key)
         self.state = root / "STATE"
         ctx = patch.dict(os.environ, env, clear=True)
+        ctx.start()
+        self.addCleanup(ctx.stop)
+        self.queue = {}
+        ctx = patch.object(Arr, "queue", lambda app: self.queue)
         ctx.start()
         self.addCleanup(ctx.stop)
         self.wake = threading.Event()
@@ -315,3 +321,93 @@ class InterfaceTests(unittest.TestCase):
         self.request("/api/jobs", {**changed, "action": "undo"})
         self.request("/api/jobs", update, expected=400)
         self.assertEqual(self.request("/api/state")["jobs"][0]["choices"]["picks"], {})
+
+    def download(self, token="private-id", name="BR-DISK", source="bluray", **fields):
+        row = {
+            "title": "Film 1994 1080p Blu-ray AVC",
+            "status": "downloading",
+            "size": 40_000_000_000,
+            "sizeleft": 30_000_000_000,
+            "timeleft": "1.00:16:11",
+            "downloadId": token,
+            "quality": {"quality": {"name": name, "source": source}},
+            **fields,
+        }
+        self.queue[token] = [row]
+        return row
+
+    def listed(self):
+        return {j["label"]: j for j in self.request("/api/state")["jobs"]}
+
+    def test_download_is_listed_once_from_start_to_job(self):
+        live = {"RADARR_URL": "http://radarr.invalid", "DRY_RUN": "false"}
+        key = self.state / "key"
+        key.write_text("test-only")
+        with patch.dict(os.environ, {**live, "RADARR_KEY_FILE": str(key)}):
+            row = self.download()
+            (job,) = self.request("/api/state")["jobs"]
+            self.assertEqual((job["status"], job["disc"]), ("downloading", "likely"))
+            self.assertEqual((job["progress"], job["eta"]), (0.25, 87371))
+            self.assertNotIn("private-id", json.dumps(job))
+            for fields, status in (
+                ({"status": "paused", "timeleft": None}, "paused"),
+                ({"status": "warning", "errorMessage": "The download is stalled"}, "stalled"),
+                ({"status": "warning", "errorMessage": "Missing files"}, "warning"),
+                ({"status": "queued", "size": 0, "sizeleft": 0}, "queued"),
+            ):
+                with self.subTest(status=status):
+                    self.download(**fields)
+                    (job,) = self.request("/api/state")["jobs"]
+                    self.assertEqual(job["status"], status)
+
+            row.update(status="completed", sizeleft=0, outputPath="/elsewhere/film")
+            self.queue["private-id"] = [row]
+            base = {"url": "http://radarr.invalid/api/v3/", "excluded": []}
+            baseline = self.state / "radarr.baseline.json"
+            # The first live poll leaves finished downloads alone, so nothing may promise otherwise.
+            row["outputPath"] = os.environ["DOWNLOADS"] + "/film"
+            self.assertFalse(self.listed())
+            baseline.write_text(json.dumps(base))
+            (job,) = self.request("/api/state")["jobs"]
+            self.assertEqual(job["status"], "waiting")
+            row["outputPath"] = "/elsewhere/film"
+            self.assertFalse(self.listed())
+            row["outputPath"] = os.environ["DOWNLOADS"] + "/film"
+
+            saved = {"id": ticket("radarr", "private-id"), "label": row["title"], "items": []}
+            file = self.state / (saved["id"] + ".json")
+            for status, count in (("waiting", 1), ("review", 1), ("ignored", 0)):
+                file.write_text(json.dumps({**saved, "status": status}))
+                self.assertEqual(len(self.request("/api/state")["jobs"]), count)
+            file.unlink()
+            baseline.write_text(json.dumps({**base, "excluded": [saved["id"]]}))
+            self.assertFalse(self.listed())
+
+    def test_only_downloads_that_can_be_discs_are_listed(self):
+        self.request("/api/settings", {"revision": 0, "changes": self.app})
+        # Qualities as Sonarr 4 and Radarr 7 report them.
+        for title, name, source, guess in (
+            ("Film 2001 1080p Blu-ray VC-1 TrueHD 5.1", "BR-DISK", "bluray", "likely"),
+            ("Show S02 1080p Blu-ray AVC DTS-HD MA 5.1", "Bluray-1080p", "bluray", "possible"),
+            ("Show S01 BDMV", "Unknown", "unknown", "possible"),
+            ("Show.S01.1080p.BluRay.x264-GRP", "Bluray-1080p", "bluray", None),
+            ("Show.S01.1080p.BluRay.REMUX.AVC-GRP", "Bluray-1080p Remux", "blurayRaw", None),
+            ("Film.2001.1080p.BluRay.REMUX.AVC-GRP", "Remux-1080p", "bluray", None),
+            ("Show S01 NTSC DVD9 MPEG-2", "DVD", "dvd", None),
+            ("Show.S01.1080p.AMZN.WEB-DL.H.264-GRP", "WEBDL-1080p", "web", None),
+            ("Show S01 1080p", "HDTV-1080p", "television", None),
+            ("Film.2001.mkv", "Unknown", "unknown", None),
+        ):
+            with self.subTest(title=title):
+                self.queue.clear()
+                self.download(title=title, name=name, source=source)
+                self.assertEqual(self.listed().get(title, {}).get("disc"), guess)
+
+    def test_unreachable_app_keeps_saved_jobs_and_reports_the_error(self):
+        self.request("/api/settings", {"revision": 0, "changes": self.app})
+        held = {"id": "sonarr-a", "status": "review", "label": "Held", "items": []}
+        (self.state / "sonarr-a.json").write_text(json.dumps(held))
+        with patch.object(Arr, "queue", side_effect=TimeoutError):
+            state = self.request("/api/state")
+        self.assertEqual([j["label"] for j in state["jobs"]], ["Held"])
+        self.assertEqual(state["polls"]["sonarr"]["error"], "TimeoutError")

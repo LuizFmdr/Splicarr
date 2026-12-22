@@ -4,6 +4,7 @@ import base64
 import hmac
 import json
 import os
+import re
 import secrets
 import shutil
 import threading
@@ -12,9 +13,18 @@ from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .arr import Arr
+from .arr import Arr, disc_guess
 from .config import APPS, options, read_preferences, settings
-from .worker import request_id, request_lock, revision, save, sync_directory
+from .worker import (
+    completed,
+    reachable,
+    request_id,
+    request_lock,
+    revision,
+    save,
+    sync_directory,
+    ticket,
+)
 
 STATIC = Path(__file__).parent / "static"
 FILES = {
@@ -37,6 +47,32 @@ def load(file):
         return json.loads(file.read_text()), file.stat().st_mtime
     except FileNotFoundError:
         return None, 0
+
+
+def stage(job, cfg):
+    """Name the step an active job is at, from what the worker has saved and staged so far."""
+    if job["status"] != "active":
+        return job["status"], None
+    left = [item for item in job.get("items", []) if not item.get("done")]
+    if any(item.get("submitting") for item in left):
+        return "importing", None
+    item = left[0] if left else {}
+    try:
+        # Anything but a finished MKV is still being written.
+        files = [f for f in (cfg.stage / job["id"]).iterdir() if f.suffix != ".mkv"]
+        written = sum(f.stat().st_size for f in files)
+    except FileNotFoundError:
+        files = []
+    if not files:
+        if job.get("reason") or job.get("errors"):
+            return "waiting", None
+        return "importing" if "output" in item else "analyzing", None
+    if "sourceSize" not in item:
+        return "remuxing", None
+    # The MKV ends up slightly smaller than its source, so this is an estimate.
+    total = len(job["items"])
+    share = min(written / item["sourceSize"], 0.99)
+    return "remuxing", (total - len(left) + share) / total
 
 
 def jobs(cfg):
@@ -74,6 +110,7 @@ def jobs(cfg):
                     pending.pop(key)
                 choices = job.get("choices") if job["status"] == "review" else None
                 picks = request.get("items") or job.get("picks") or []
+                status, progress = stage(job, cfg)
                 yield {
                     "id": job["id"],
                     "revision": version,
@@ -82,9 +119,11 @@ def jobs(cfg):
                     "app": name,
                     "preview": dry,
                     "updated": updated,
-                    "status": job["status"],
+                    "status": status,
+                    "progress": progress,
                     "label": job["label"],
-                    "reason": job.get("reason", ""),
+                    "reason": job.get("reason")
+                    or ("Retrying after an error" if job.get("errors") else ""),
                     "items": [shown(i) for i in job.get("items", [])],
                     "choices": choices
                     and {
@@ -112,11 +151,61 @@ def jobs(cfg):
             }
 
 
+def seconds(span):
+    """Read a .NET time span such as 00:16:11 or 1.02:03:04."""
+    match = re.match(r"(?:(\d+)\.)?(\d+):(\d+):(\d+)", span or "")
+    if not match:
+        return None
+    days, hours, minutes, rest = (int(n or 0) for n in match.groups())
+    return ((days * 24 + hours) * 60 + minutes) * 60 + rest
+
+
+def downloads(endpoint, cfg):
+    """List releases the worker has no record of yet. It can be busy with one disc for hours."""
+    app = Arr(endpoint)
+    app.timeout = 5
+    groups = app.queue()
+    base = load(cfg.state / (app.app + ".baseline.json"))[0]
+    known = {file.stem for file in cfg.state.glob(app.app + "-*.json")}
+    known.update(base["excluded"] if base else ())
+    for token, rows in groups.items():
+        key, row = ticket(app.app, token), rows[0]
+        guess = disc_guess(row)
+        if key in known or not guess or not reachable(rows, endpoint.downloads):
+            continue
+        status, note = row.get("status"), row.get("errorMessage") or ""
+        if completed(rows):
+            # Dry runs report finished releases as previews. The first live poll excludes them.
+            if cfg.dry_run or not base:
+                continue
+            status = "waiting"
+        elif "stalled" in note:
+            status = "stalled"
+        elif status not in ("downloading", "queued", "paused", "failed"):
+            status = "warning"
+        size = row.get("size")
+        yield {
+            "id": key,
+            "app": app.app,
+            "preview": cfg.dry_run,
+            "updated": time.time(),
+            "status": status,
+            "progress": 1 - row.get("sizeleft", size) / size if size else None,
+            "size": size,
+            "eta": seconds(row.get("timeleft")),
+            "disc": guess,
+            "label": row.get("title", "")[:120],
+            "reason": note,
+            "items": [],
+        }
+
+
 def snapshot(errors):
     prefs = read_preferences()
     cfg = settings(prefs, allow_empty=True)
     values = options(prefs)
     polls = {}
+    upcoming = []
     for endpoint in cfg.apps:
         ok = cfg.state / (endpoint.name + ".ok")
         polls[endpoint.name] = {
@@ -124,6 +213,14 @@ def snapshot(errors):
             "error": errors.get(endpoint.name),
             "skipped": int(ok.read_text() or 0) if ok.exists() else 0,
         }
+        try:
+            upcoming.extend(downloads(endpoint, cfg))
+        except Exception as error:  # noqa: BLE001 - an unreachable app must not hide saved jobs
+            polls[endpoint.name]["error"] = errors.get(endpoint.name) or type(error).__name__
+    # Read jobs last. A release the worker picked up meanwhile then shows once, as its job.
+    rows = list(jobs(cfg))
+    ids = {job["id"] for job in rows}
+    rows.extend(job for job in upcoming if job["id"] not in ids)
     beat = cfg.state / "heartbeat"
     return {
         "values": values,
@@ -132,7 +229,7 @@ def snapshot(errors):
         "polls": polls,
         "healthy": beat.exists() and time.time() - beat.stat().st_mtime < 360,
         "free": shutil.disk_usage(cfg.stage).free,
-        "jobs": sorted(jobs(cfg), key=lambda j: j["updated"], reverse=True),
+        "jobs": sorted(rows, key=lambda j: j["updated"], reverse=True),
     }
 
 
