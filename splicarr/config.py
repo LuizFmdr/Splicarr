@@ -28,6 +28,7 @@ class Settings:
     poll_seconds: int
     grace_seconds: int
     reserve: int
+    library: tuple[Path, ...]
 
 
 @dataclass(frozen=True)
@@ -163,4 +164,5 @@ def settings(prefs=None, *, allow_empty=False):
         number("POLL_SECONDS", 90, 10, values),
         number("GRACE_SECONDS", 120, values=values),
         number("RESERVE_GIB", 20, values=values) * 1024**3,
+        tuple(Path(part) for part in os.getenv("LIBRARY", "/library").split(":") if part),
     )

@@ -198,7 +198,7 @@ function action(j) {
   if (j.request)
     return actionButton(j, "undo", "undo", "Undo", "Undo " + actions[j.request][3] + " for");
   const name =
-    j.preview && j.status === "planned"
+    j.status === "planned"
       ? "approve"
       : !j.preview && j.status === "review"
         ? "retry"
@@ -309,6 +309,13 @@ function detail(j) {
       (note(j) ? "<p>" + note(j) + "</p>" : "") +
       meter(j) +
       "</div>" +
+      (j.replaces
+        ? '<div class="detail"><strong>' +
+          (j.status === "complete" ? "Replaced raw import" : "Raw import") +
+          "</strong><p>" +
+          esc(j.replaces) +
+          "</p></div>"
+        : "") +
       (j.request ? pending(j) : "") +
       j.items
         .map(
@@ -333,9 +340,13 @@ function detail(j) {
         : j.status === "review"
           ? j.preview
             ? "<p>Dry runs check this release again at every poll.</p>"
-            : "<p>Check the importing app’s history first. Retry matches the release again, reuses a finished MKV and never replaces a library file.</p>"
+            : j.replaces
+              ? "<p>The raw import stays in place until you approve or choose a playlist. After that, Retry sends the same replacement again. Otherwise it only checks the release again.</p>"
+              : "<p>Check the importing app’s history first. Retry matches the release again, reuses a finished MKV and never replaces a library file.</p>"
           : j.status === "planned"
-            ? "<p>Approve this exact plan to run it once Dry Run is off.</p>"
+            ? j.preview
+              ? "<p>Approve this exact plan to run it once Dry Run is off.</p>"
+              : "<p>Approve to remux this playlist from the disc and check the MKV. Radarr then swaps it for the raw import above and moves that file to its recycle bin, or deletes it if there is none. The download is not touched. External subtitles are kept.</p>"
             : ""),
     '<span class="push"></span><button class="btn" data-close>Close</button>' +
       action(j) +
@@ -376,6 +387,8 @@ const span = (s) =>
       : Math.floor(s / 86400) + " d " + Math.floor((s / 3600) % 24) + " h";
 function note(j) {
   if (j.status === "waiting" && !j.reason) return "Download complete, not checked for a disc yet";
+  if (j.status === "planned" && j.replaces)
+    return "Radarr imported the raw disc stream. Approve to replace it with an MKV";
   if (!j.disc) return "";
   return (
     (j.size ? bytes(j.size) + " · " : "") +
