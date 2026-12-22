@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run from this directory. No host media, credentials or external network at test time.
 set -eu
-docker build -t splicarr:local .
+docker build -t splicarr:local "$@" .
 # Only the tests author DVDs. Keep dvdauthor out of the shipped image.
 docker build -t splicarr:test - <<'EOF'
 FROM splicarr:local
