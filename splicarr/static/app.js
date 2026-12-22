@@ -47,7 +47,7 @@ const when = (t) =>
     : "Never";
 const apps = ["sonarr", "radarr"];
 const sections = {
-  activity: ["queue", "review", "history"],
+  activity: ["queue", "review", "history", "subtitles"],
   settings: ["connect", "general"],
   system: ["status"],
 };
@@ -105,6 +105,7 @@ $("#search span").innerHTML = icon("search");
 $("#nav").onclick = () => toggleNav(false);
 $("main").addEventListener("click", () => toggleNav(false));
 function matching(view) {
+  if (view === "subtitles") return data.subtitles.files.filter(needsLook);
   return data.jobs.filter((j) =>
     view === "history"
       ? j.status === "complete"
@@ -157,7 +158,8 @@ function render() {
   search.disabled = group !== "activity";
   search.placeholder = search.disabled ? "" : "Search activity";
   tools.innerHTML = "";
-  if (group === "activity") activity();
+  if (page === "subtitles") subtitles();
+  else if (group === "activity") activity();
   else if (group === "settings") settings();
   else status();
 }
@@ -562,7 +564,169 @@ function activity() {
   };
   rows();
 }
-search.oninput = rows;
+search.oninput = () => (page === "subtitles" ? subtitleRows() : rows());
+// Listed in the order the page shows them: what needs a person comes first.
+const verdicts = {
+  failed: ["review", "warn", "Splicarr could not read the video or the subtitle."],
+  held: ["review", "warn", "A repair did not check out, or Bazarr could not help. Nothing was changed."],
+  suspect: ["review", "warn", "The subtitle has no clear match with any video in the folder."],
+  wrong: ["review", "warn", "The subtitle belongs to another episode."],
+  unmatched: ["review", "warn", "The subtitle belongs to another episode, and there is no replacement."],
+  off: ["review", "warn", "The lines are out of sync. SUBTITLES=fix moves them."],
+  unsure: ["review", "warn", "The subtitle seems right, but the speech is too unclear to move it."],
+  waiting: ["clock", "warn", "The subtitle provider is paused. Splicarr asks again later."],
+  fixed: ["check", "good", "Splicarr repaired this file."],
+  requested: ["download", "", "Splicarr asked Bazarr for another subtitle."],
+  restored: ["undo", "", "The original is back in place. Splicarr leaves this file alone."],
+};
+const needsLook = (f) => verdicts[f.status][1] === "warn";
+const views = {
+  "": ["All Results", () => true],
+  look: ["Needs a Look", needsLook],
+  fixed: ["Fixed", (f) => f.status === "fixed"],
+};
+let view = "";
+const undoFile = (f) =>
+  f.undo
+    ? '<button class="btn" data-undo aria-label="' +
+      esc("Undo repair of " + fileName(f)) +
+      '">' +
+      icon("undo") +
+      "Undo</button>"
+    : "";
+const fileName = (f) => f.path.split("/").pop();
+async function undoRepair(f, button) {
+  if (!confirm("Put the original subtitle back? Splicarr then leaves this file alone.")) return;
+  button.disabled = true;
+  try {
+    const r = await api("subtitles", { path: f.path, revision: f.revision });
+    await reload();
+    message(r.message);
+  } catch (e) {
+    await reload();
+    button.disabled = false;
+    message(e.message, true);
+  }
+}
+function subtitleDetail(f) {
+  popup(
+    fileName(f),
+    '<div class="detail">' +
+      cap(f.status) +
+      " · Checked " +
+      when(f.checked) +
+      "<p>" +
+      verdicts[f.status][2] +
+      "</p>" +
+      (f.detail ? "<p>" + esc(f.detail) + "</p>" : "") +
+      '</div><div class="detail"><strong>File</strong><p>' +
+      esc(f.path) +
+      "</p></div>",
+    '<span class="push"></span><button class="btn" data-close>Close</button>' + undoFile(f),
+  );
+  modal.querySelectorAll("[data-undo]").forEach((el) => (el.onclick = () => undoRepair(f, el)));
+}
+function subtitles() {
+  refreshTools();
+  tools.insertAdjacentHTML(
+    "beforeend",
+    '<label class="push">' +
+      icon("filter") +
+      '<select aria-label="Filter by result">' +
+      Object.entries(views)
+        .map(([key, [name]]) => '<option value="' + key + '">' + name + "</option>")
+        .join("") +
+      "</select></label>",
+  );
+  const select = $("#tools select");
+  select.value = view;
+  select.onchange = () => {
+    view = select.value;
+    subtitleRows();
+  };
+  subtitleRows();
+}
+function subtitleRows() {
+  const { on, ok, files, error } = data.subtitles;
+  const q = search.value.trim().toLowerCase();
+  const place = (f) => Object.keys(verdicts).indexOf(f.status);
+  const list = files
+    .filter(
+      (f) =>
+        views[view][1](f) && [f.path, f.status, f.detail].join(" ").toLowerCase().includes(q),
+    )
+    .sort((a, b) => place(a) - place(b) || b.checked - a.checked);
+  const heading =
+    "<h1>Subtitles <small>" +
+    matching("subtitles").length +
+    " to look at · " +
+    files.filter(views.fixed[1]).length +
+    " fixed · " +
+    ok +
+    " OK</small></h1>" +
+    (error ? '<p class="warn">Could not read the subtitle results (' + esc(error) + ").</p>" : "") +
+    (!on && files.length
+      ? '<p class="warn">Subtitle checks are off. These results are from earlier checks.</p>'
+      : "");
+  if (!list.length) {
+    const [title, text] = files.length
+      ? ["No matching subtitles", "Try a different search or filter."]
+      : error
+        ? ["No results to show", "Check the library and state directories."]
+        : !on
+          ? [
+              "Subtitle checks are off",
+              "Set SUBTITLES=check and mount your library to compare external subtitles with the sound of their videos.",
+            ]
+          : ok
+            ? ["Nothing needs a look", "Every subtitle checked so far is in sync."]
+            : ["Nothing checked yet", "Results appear here while Splicarr goes through your library."];
+    content.innerHTML =
+      heading +
+      '<div class="empty">' +
+      icon("queue") +
+      "<h3>" +
+      title +
+      "</h3><p>" +
+      text +
+      "</p></div>";
+    return;
+  }
+  content.innerHTML =
+    heading +
+    '<div class="tablewrap"><table class="files"><thead><tr><th>File</th><th>Status</th><th class="time">Checked</th><th></th></tr></thead><tbody>' +
+    list
+      .map((f, n) => {
+        const [ico, color, hint] = verdicts[f.status];
+        return (
+          '<tr data-file="' +
+          n +
+          '"><td class="title"><button data-job>' +
+          esc(fileName(f)) +
+          "</button><small>" +
+          esc(f.detail || hint) +
+          '</small></td><td><span class="badge ' +
+          color +
+          '">' +
+          icon(ico) +
+          cap(f.status) +
+          '</span></td><td class="time muted">' +
+          when(f.checked) +
+          '</td><td class="actions">' +
+          undoFile(f) +
+          '<button data-job aria-label="View subtitle details">' +
+          icon("next") +
+          "</button></td></tr>"
+        );
+      })
+      .join("") +
+    "</tbody></table></div>";
+  content.querySelectorAll("[data-file]").forEach((row) => {
+    const f = list[Number(row.dataset.file)];
+    row.querySelectorAll("[data-job]").forEach((el) => (el.onclick = () => subtitleDetail(f)));
+    row.querySelectorAll("[data-undo]").forEach((el) => (el.onclick = () => undoRepair(f, el)));
+  });
+}
 function field(key, name, hint, type = "text", extra = "") {
   const v = data.values[key] || "",
     disabled = locked(key);

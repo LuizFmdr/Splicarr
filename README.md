@@ -58,7 +58,7 @@ Splicarr can also check the external subtitles in your library against the sound
 | Unclear from the sound alone | With `WHISPER_URL` set, compares the words with a transcript. That settles most of these files, including subtitles with several jumps or the wrong speed. |
 | Still unclear | Nothing. The file is listed for you to look at. |
 
-A subtitle counts as wrong only when it clearly matches a different video in the same folder, or when the transcript is in its language and hardly any words match. A repair made from the sound is measured again and dropped unless it lands within 0.3 seconds. A repair made from a transcript has to place at least 80% of the lines it was not based on within half a second. When segments are moved or cut out, Splicarr listens again while a sample of the lines is shown, and at least half of their words must be said right then. The report names the file the lines came from, how many fit and how much speech has no line. The first original of each file is kept under `/state/replaced`. Put it back by hand and Splicarr leaves that file alone.
+A subtitle counts as wrong only when it clearly matches a different video in the same folder, or when the transcript is in its language and hardly any words match. A repair made from the sound is measured again and dropped unless it lands within 0.3 seconds. A repair made from a transcript has to place at least 80% of the lines it was not based on within half a second. When segments are moved or cut out, Splicarr listens again while a sample of the lines is shown, and at least half of their words must be said right then. The report names the file the lines came from, how many fit and how much speech has no line. The first original of each file is kept under `/state/replaced`. Use **Undo** on the Subtitles page or put it back by hand, and Splicarr leaves that file alone.
 
 Subtitle tracks inside the video are ignored on purpose. Many external files are extracted from them and share their mistakes.
 
@@ -71,7 +71,11 @@ docker exec splicarr python3 -m splicarr subtitles
 docker exec splicarr python3 -m splicarr subtitles "/tv/Example Show/Season 01"
 ```
 
-The first command prints the findings. The second checks one folder now. Splicarr looks for new files about every 10 minutes and starts with the newest. The first pass reads the audio of every video that has an external subtitle, so a large library can take days. Videos without any external subtitle are not touched, even when another file has their lines. Results show on the command line only.
+The first command prints the findings. The second checks one folder now. Splicarr looks for new files about every 10 minutes and starts with the newest. The first pass reads the audio of every video that has an external subtitle, so a large library can take days. Videos without any external subtitle are not touched, even when another file has their lines.
+
+The web interface shows the same findings under **Activity → Subtitles**. Files that need a look come first, then the repaired ones. Files that are `ok` are only counted. Select a file to read the whole reason.
+
+**Undo** puts the first original of a `fixed` file back and sets its status to `restored`. Splicarr refuses when the video or the subtitle changed after the repair, when one of them or the original is gone, and while it checks that folder. There is no **Undo** unless `SUBTITLES=fix` is set and the library mount is writable. It is also missing for files that Bazarr has replaced, because their original is the one that was wrong.
 
 Statuses are `ok`, `off` (would be moved), `wrong` (another episode), `unmatched` (another episode, no replacement here and no Bazarr set), `fixed`, `requested` (asked Bazarr for another one), `waiting` (the provider is paused, asked again later), `unsure` (seems right, speech too unclear to move it), `suspect` (no clear match with any video in the folder), `held` (a repair did not check out or Bazarr could not help), `restored` and `failed`. Shows with constant music, laughter or little dialogue often end up `unsure`. Forced subtitles are skipped. Two languages are never mixed.
 
