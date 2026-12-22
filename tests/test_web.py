@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 from unittest.mock import patch
 
+from splicarr.__main__ import main
 from splicarr.arr import Arr
 from splicarr.config import settings
 from splicarr.web import Server
@@ -64,6 +65,20 @@ class InterfaceTests(unittest.TestCase):
         res.read()
         self.assertEqual(res.status, 303)
         return res
+
+    def test_password_from_environment_or_file(self):
+        file = self.state / "web"
+        file.write_text("from-the-file\n")
+        env = {"WEB_PORT": "8790", "WEB_PASSWORD_FILE": str(file)}
+        for value, expected in (("from-the-env", "from-the-env"), ("", "from-the-file")):
+            with (
+                patch.dict(os.environ, env | {"WEB_PASSWORD": value}),
+                patch("sys.argv", ["splicarr"]),
+                patch("splicarr.__main__.Server", side_effect=ValueError) as server,
+                self.assertRaises(ValueError),
+            ):
+                main()
+            self.assertEqual(server.call_args.args[1], expected)
 
     def request(self, path, body=None, expected=200, headers=None):
         client = HTTPConnection(*self.server.server_address, timeout=3)

@@ -6,21 +6,26 @@
   <Project>https://github.com/LuizFmdr/Splicarr</Project>
   <Support>https://github.com/LuizFmdr/Splicarr/issues</Support>
   <TemplateURL>https://raw.githubusercontent.com/LuizFmdr/Splicarr/main/templates/splicarr.xml</TemplateURL>
-  <Icon>https://raw.githubusercontent.com/LuizFmdr/Splicarr/main/icon.svg</Icon>
+  <Icon>https://raw.githubusercontent.com/LuizFmdr/Splicarr/main/icon.png</Icon>
   <Beta>true</Beta>
-  <Overview>Turn unencrypted Blu-ray folders from completed Sonarr or Radarr queues into MKVs without re-encoding. Starts in dry run. Create the private web password file before starting. Sign in as admin, then add Sonarr or Radarr under Settings / Connect. Use on a trusted network behind HTTPS.</Overview>
-  <Category>MediaApp:Video Tools:</Category>
+  <Overview>Turn unencrypted Blu-ray folders from completed Sonarr or Radarr queues into MKVs without re-encoding. Starts in dry run and imports nothing until you turn that off. Sign in as admin with the password you set here, then add Sonarr or Radarr under Settings / Connect. Use on a trusted network behind HTTPS.</Overview>
+  <Requires>Sonarr or Radarr, with the shared staging folder mounted in the same app. Intact Blu-ray folders without copy protection. Splicarr does not decrypt discs.</Requires>
+  <Category>MediaApp:Video Tools:Utilities</Category>
   <WebUI>http://[IP]:[PORT:8790]/</WebUI>
   <Network>bridge</Network>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
   <ExtraParams>--user 99:100 --read-only --tmpfs /tmp:rw,noexec,nosuid,size=128m --cap-drop=ALL --security-opt=no-new-privileges</ExtraParams>
-  <Config Name="Completed downloads" Target="/downloads" Mode="ro" Type="Path" Display="always" Required="true" Description="Parent of completed downloads, mounted read-only."/>
-  <Config Name="Shared staging" Target="/stage" Mode="rw" Type="Path" Display="always" Required="true" Description="Dedicated directory also visible to the importing apps."/>
-  <Config Name="Private job state" Target="/state" Mode="rw" Type="Path" Display="always" Required="true" Default="/mnt/user/appdata/splicarr/state">/mnt/user/appdata/splicarr/state</Config>
+  <Config Name="Web password" Target="WEB_PASSWORD" Type="Variable" Display="always" Required="true" Mask="true" Description="Choose a unique password of at least 12 letters and digits. Unraid removes angle brackets from this field. The username is admin."/>
+  <Config Name="Completed downloads" Target="/downloads" Mode="ro" Type="Path" Display="always" Required="true" Description="Folder your download client saves completed downloads to. Mounted read-only."/>
+  <Config Name="Shared staging" Target="/stage" Mode="rw" Type="Path" Display="always" Required="true" Description="A dedicated empty folder for finished MKVs that Sonarr or Radarr can also see. Use the same share as your library to allow hardlinks."/>
+  <Config Name="Private job state" Target="/state" Mode="rw" Type="Path" Display="always" Required="true" Description="Settings, app API keys and job records. Keep it private and back it up." Default="/mnt/user/appdata/splicarr/state">/mnt/user/appdata/splicarr/state</Config>
   <Config Name="Web interface" Target="8790" Default="8790" Mode="tcp" Type="Port" Display="always" Required="true" Description="Private HTTP interface for the administrator.">8790</Config>
   <Config Name="Web port inside container" Target="WEB_PORT" Type="Variable" Display="advanced" Required="true" Default="8790">8790</Config>
-  <Config Name="Credentials directory" Target="/keys" Mode="ro" Type="Path" Display="always" Required="true" Description="Create a file named web containing a strong unique password of at least 12 printable ASCII characters. Username is admin." Default="/mnt/user/appdata/splicarr/keys">/mnt/user/appdata/splicarr/keys</Config>
+  <Config Name="Credentials directory" Target="/keys" Mode="ro" Type="Path" Display="advanced" Required="false" Description="Optional key files, such as bazarr for the subtitle check." Default="/mnt/user/appdata/splicarr/keys">/mnt/user/appdata/splicarr/keys</Config>
   <Config Name="Subtitle check" Target="SUBTITLES" Type="Variable" Display="advanced" Required="false" Default="off|check|fix" Description="Check external subtitles against the sound. Needs the library mount.">off</Config>
-  <Config Name="Library" Target="/library" Mode="rw" Type="Path" Display="advanced" Required="false" Description="Library for the subtitle check. To let Bazarr replace wrong downloads, mount it at the path Bazarr uses and set LIBRARY to that path."/>
+  <Config Name="Library" Target="/library" Mode="rw" Type="Path" Display="advanced" Required="false" Description="Library for the subtitle check. To let Bazarr replace wrong downloads, mount it at the path Bazarr uses and set Library paths to that path."/>
+  <Config Name="Library paths" Target="LIBRARY" Type="Variable" Display="advanced" Required="false" Default="/library" Description="Library folders inside the container for the subtitle check, separated by colons.">/library</Config>
+  <Config Name="Bazarr URL" Target="BAZARR_URL" Type="Variable" Display="advanced" Required="false" Description="Lets the subtitle fix ask Bazarr for another download. Put the API key in a file named bazarr in the credentials directory."/>
+  <Config Name="Whisper URL" Target="WHISPER_URL" Type="Variable" Display="advanced" Required="false" Description="Wyoming speech-to-text server for unclear subtitles, for example tcp://192.168.1.10:10300."/>
 </Container>
