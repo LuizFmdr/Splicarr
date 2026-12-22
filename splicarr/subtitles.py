@@ -659,9 +659,9 @@ def folders(library):
     for root in library:
         for name, _, files in os.walk(root):
             stamps = [
-                (Path(name) / file).stat().st_mtime
-                for file in files
-                if Path(file).suffix.lower() in SUBTITLES
+                path.stat().st_mtime
+                for path in (Path(name) / file for file in files)
+                if path.suffix.lower() in SUBTITLES and path.is_file()
             ]
             if stamps:
                 found[Path(name)] = max(stamps)
