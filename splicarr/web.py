@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import threading
 import time
 from http.client import HTTPException
@@ -13,8 +14,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
 
+from . import subtitles
 from .arr import Arr, disc_guess
 from .config import APPS, options, read_preferences, settings
+from .config import subtitles as subtitle_settings
 from .worker import (
     completed,
     reachable,
@@ -203,6 +206,25 @@ def downloads(endpoint, cfg):
         }
 
 
+def subtitle_results(state):
+    try:
+        return subtitles.results(subtitle_settings(), state)
+    except (OSError, ValueError, sqlite3.Error) as error:
+        # A missing library must not hide the jobs.
+        return {"on": True, "ok": 0, "files": [], "error": type(error).__name__}
+
+
+def undo_subtitle(body):
+    if not isinstance(body, dict):
+        raise ValueError("Missing file")
+    state = settings(allow_empty=True).state
+    try:
+        subtitles.undo(subtitle_settings(), state, body.get("path"), body.get("revision"))
+    except sqlite3.Error:
+        raise ValueError("Could not use the subtitle records. Refresh and try again.") from None
+    return {"message": "Original subtitle put back. Splicarr leaves this file alone."}
+
+
 def snapshot(errors):
     prefs = read_preferences()
     cfg = settings(prefs, allow_empty=True)
@@ -233,6 +255,7 @@ def snapshot(errors):
         "healthy": beat.exists() and time.time() - beat.stat().st_mtime < 360,
         "free": shutil.disk_usage(cfg.stage).free,
         "jobs": sorted(rows, key=lambda j: j["updated"], reverse=True),
+        "subtitles": subtitle_results(cfg.state),
     }
 
 
@@ -510,7 +533,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.login()
         if not self.authorized():
             return
-        if self.path not in ("/api/settings", "/api/test", "/api/jobs"):
+        if self.path not in ("/api/settings", "/api/test", "/api/jobs", "/api/subtitles"):
             return self.reply(404, {})
         if (
             self.headers.get("X-Splicarr") != "1"
@@ -524,6 +547,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if self.path == "/api/test":
                 result = change(body, test=True)
+            elif self.path == "/api/subtitles":
+                result = undo_subtitle(body)
             else:
                 with self.server.mutex:
                     result = act(body) if self.path == "/api/jobs" else change(body)
