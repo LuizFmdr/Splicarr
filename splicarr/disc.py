@@ -1,5 +1,7 @@
 """Conservative, read-only BDMV inspection and playlist matching."""
 
+import hashlib
+import json
 import os
 import re
 from collections import defaultdict
@@ -10,6 +12,10 @@ class Review(Exception):
     """Do not attempt automatic import."""
 
     choices = None  # What the user can pick from when only the match is unclear.
+
+
+class StaleSelection(Review):
+    """The user must see current options before choosing again."""
 
 
 class Later(Exception):
@@ -78,6 +84,11 @@ def parse(path):
     return tuple(items)
 
 
+def cut_id(items):
+    """Identify a cut by its ordered clips and exact in/out points."""
+    return hashlib.sha256(json.dumps(items).encode()).hexdigest()
+
+
 def length(items):
     return sum(end - start for _, start, end in items) / 45000
 
@@ -105,7 +116,12 @@ def choices(targets, discs, runtime=None):
             if length(items) > 60 and items not in seen:
                 seen.add(items)
                 found.append(
-                    {"playlist": str(path), "seconds": round(length(items)), "clips": len(items)}
+                    {
+                        "playlist": str(path),
+                        "seconds": round(length(items)),
+                        "clips": len(items),
+                        "cut": cut_id(items),
+                    }
                 )
     if runtime:
         found.sort(key=lambda cut: abs(cut["seconds"] - runtime * 60))
@@ -189,9 +205,10 @@ def season_map(discs, catalog, hint, runtime, root):
     return mapping
 
 
-def check_source(playlist):
+def check_source(playlist, cuts=None):
     """Verify all referenced clips, including multi-clip movie playlists."""
-    cuts = parse(playlist)
+    if cuts is None:
+        cuts = parse(playlist)
     require(cuts and length(cuts) > 60, "empty or short playlist")
     size = 0
     for clip, _, _ in cuts:

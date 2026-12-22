@@ -164,12 +164,24 @@ class InterfaceTests(unittest.TestCase):
         self.request("/api/settings", {"revision": 0, "changes": self.app})
         self.wake.clear()
         raw = {"name": "Film", "playlist": "/downloads/sample", "target": 5}
-        plan = {"id": "sonarr-a", "status": "planned", "label": "Example", "items": [raw]}
+        plan = {
+            "id": "sonarr-a",
+            "status": "planned",
+            "label": "Example",
+            "items": [raw],
+            "identity": ["preview-id"],
+        }
         held = {"id": "sonarr-b", "status": "review", "label": "Held", "items": []}
         (self.state / "sonarr.preview.json").write_text(json.dumps([plan]))
         (self.state / "sonarr-b.json").write_text(json.dumps(held))
         shown = [{"name": "Film", "playlist": "/downloads/sample"}]
-        approve = {"id": "sonarr-a", "action": "approve", "items": shown}
+        versions = {j["id"]: j["revision"] for j in self.request("/api/state")["jobs"]}
+        approve = {
+            "id": "sonarr-a",
+            "action": "approve",
+            "items": shown,
+            "revision": versions["sonarr-a"],
+        }
         for bad in (
             [],
             {**approve, "id": "../private/settings"},
@@ -183,10 +195,13 @@ class InterfaceTests(unittest.TestCase):
         self.assertFalse((self.state / "requests").exists())
         self.request("/api/jobs", approve, headers={}, expected=401)
         self.assertIn("Dry Run is off", self.request("/api/jobs", approve)["message"])
-        self.request("/api/jobs", {"id": "sonarr-b", "action": "retry", "items": []})
+        self.request(
+            "/api/jobs",
+            {"id": "sonarr-b", "action": "retry", "items": [], "revision": versions["sonarr-b"]},
+        )
         self.assertTrue(self.wake.is_set())
         saved = json.loads((self.state / "requests/sonarr-a.json").read_text())
-        self.assertEqual(saved, {"action": "approve", "items": [raw]})
+        self.assertEqual(saved, {"action": "approve", "items": [raw], "identity": ["preview-id"]})
         rows = {j["id"]: j["request"] for j in self.request("/api/state")["jobs"]}
         self.assertEqual(rows, {"sonarr-a": "approve", "sonarr-b": "retry"})
         with patch.dict(os.environ, {"DRY_RUN": "false"}):
@@ -197,15 +212,27 @@ class InterfaceTests(unittest.TestCase):
     def test_choose_accepts_only_offered_playlists(self):
         self.request("/api/settings", {"revision": 0, "changes": self.app})
         targets = [{"name": f"Show - S01E0{n}", "target": 5, "episode": n} for n in (1, 2)]
-        cuts = [{"playlist": f"/downloads/{n}", "seconds": 60, "clips": 1} for n in "ab"]
+        cuts = [{"playlist": f"/downloads/{n}", "seconds": 60, "clips": 1, "cut": n} for n in "ab"]
         offered = {"targets": targets, "playlists": cuts}
-        held = {"id": "sonarr-a", "status": "review", "label": "Example", "choices": offered}
+        held = {
+            "id": "sonarr-a",
+            "status": "review",
+            "label": "Example",
+            "choices": offered,
+            "identity": ["original"],
+        }
         (self.state / "sonarr.preview.json").write_text(json.dumps([held]))
-        shown = self.request("/api/state")["jobs"][0]["choices"]
+        job = self.request("/api/state")["jobs"][0]
+        shown = job["choices"]
         self.assertEqual(shown["names"], ["Show - S01E01", "Show - S01E02"])
         self.assertNotIn("episode", json.dumps(shown))
         first, second = shown["names"]
-        body = {"id": "sonarr-a", "action": "choose", "items": []}
+        body = {"id": "sonarr-a", "action": "choose", "items": [], "revision": job["revision"]}
+        # A refresh can change the target without changing any displayed names or paths.
+        targets[1]["episode"] = 42
+        (self.state / "sonarr.preview.json").write_text(json.dumps([held]))
+        self.request("/api/jobs", {**body, "picks": {second: "/downloads/a"}}, expected=400)
+        body["revision"] = self.request("/api/state")["jobs"][0]["revision"]
         for picks in (
             None,
             {},
@@ -218,8 +245,9 @@ class InterfaceTests(unittest.TestCase):
         self.assertFalse((self.state / "requests").exists())
         self.request("/api/jobs", {**body, "picks": {second: "/downloads/a"}})
         saved = json.loads((self.state / "requests/sonarr-a.json").read_text())
-        self.assertEqual(saved["items"], [{**targets[1], "playlist": "/downloads/a"}])
+        self.assertEqual(saved["items"], [{**targets[1], "playlist": "/downloads/a", "cut": "a"}])
         self.assertEqual(saved["choices"], offered)
+        self.assertEqual(saved["identity"], ["original"])
         with patch.dict(os.environ, {"DRY_RUN": "false"}):
             job = self.request("/api/state")["jobs"][0]
         self.assertEqual(job["request"], "choose")

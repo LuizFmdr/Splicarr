@@ -5,7 +5,7 @@ import re
 import urllib.parse
 import urllib.request
 
-from .disc import Review, choices, movie, require, season_map
+from .disc import Review, StaleSelection, choices, movie, require, season_map
 
 
 def safe(text):
@@ -65,12 +65,14 @@ class Arr:
             require(q["pageSize"] > 0 and q["records"], "incomplete queue page")
             page += 1
 
-    def plan(self, entries, discs, root):
+    def plan(self, entries, discs, root, picks=None):
         ids = {e.get(self.id_field) for e in entries}
         require(
             len(ids) == 1 and None not in ids and 0 not in ids, "missing or mixed library match"
         )
         target = ids.pop()
+        if picks and any(i["target"] != target for i in picks):
+            raise StaleSelection("queue target changed")
         if not self.tv:
             details = self.api(f"movie/{target}")
             require(
@@ -78,6 +80,10 @@ class Arr:
                 "existing movie protected",
             )
             item = {"target": target, "name": safe(details["title"]) + f" ({details['year']})"}
+            if picks:
+                if len(picks) != 1 or picks[0]["name"] != item["name"]:
+                    raise StaleSelection("movie changed")
+                return picks
             try:
                 require(len(discs) == 1, "multiple movie discs")
                 return [{**item, "playlist": str(movie(discs[0], details["runtime"]))}]
@@ -91,17 +97,24 @@ class Arr:
         catalog = self.api("episode", seriesId=target)
         seasons = {e.get("seasonNumber") for e in entries} - {None}
         require(0 not in seasons, "specials require review")
+
+        def targets():
+            ids = {e.get("episodeId") for e in entries}
+            labelled = re.search(r"(?i)S[0-9]+E[0-9]+", entries[0]["title"])
+            for e in catalog:
+                if e["id"] in ids or (not labelled and e["seasonNumber"] in seasons):
+                    yield e
+
+        if picks:
+            # A restart can include already imported episodes. publish protects their files.
+            eligible = {e["id"]: self.item(target, series, e)["name"] for e in targets()}
+            if any(eligible.get(i.get("episode")) != i["name"] for i in picks):
+                raise StaleSelection("series or episode changed")
+            return picks
         try:
             playlists = self.match(entries, discs, root, series, catalog, seasons)
         except Review as error:
-            ids = {e.get("episodeId") for e in entries}
-            labelled = re.search(r"(?i)S[0-9]+E[0-9]+", entries[0]["title"])
-            wanted = [
-                self.item(target, series, e)
-                for e in catalog
-                if not e["hasFile"]
-                and (e["id"] in ids or (not labelled and e["seasonNumber"] in seasons))
-            ]
+            wanted = [self.item(target, series, e) for e in targets() if not e["hasFile"]]
             error.choices = choices(wanted, discs)
             raise
         return [
@@ -183,7 +196,7 @@ class Arr:
 
     def importing(self):
         return any(
-            c["name"] == "ManualImport" and c["status"] in ("queued", "started")
+            c["name"] == "ManualImport" and c["status"] in ("queued", "started", "running")
             for c in self.api("command")
         )
 

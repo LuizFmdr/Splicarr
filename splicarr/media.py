@@ -72,7 +72,7 @@ def convert(playlist, output, info, heartbeat):
     partial = output.with_suffix(".partial")
     require(not partial.is_symlink() and not output.is_symlink(), "unsafe staging path")
     require(not output.exists(), "staged file already exists, inspect before retry")
-    partial.unlink(missing_ok=True)
+    require(not partial.exists(), "partial file already exists, inspect before retry")
     audio = ",".join(str(t["id"]) for t in info["tracks"] if t["type"] == "audio")
     try:
         text = run(
@@ -80,7 +80,7 @@ def convert(playlist, output, info, heartbeat):
             heartbeat,
         )
         validate(playlist, partial, info, heartbeat)
-        # A restart trusts the final name, so the data must reach the disk first.
+        # Flush the validated file before publishing its final name.
         with partial.open("rb") as stream:
             os.fsync(stream.fileno())
         partial.rename(output)

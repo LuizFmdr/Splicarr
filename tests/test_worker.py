@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from splicarr import worker
+from splicarr import web, worker
 from splicarr.arr import Arr
 from splicarr.config import settings
 from tests.test_disc import make_clip, make_pl
@@ -57,9 +57,11 @@ class WorkerTests(unittest.TestCase):
         self.commands = []
         self.app.api = Mock(side_effect=self.api)
         self.info = {"tracks": [{"type": "audio", "properties": {"language": "eng"}}]}
+        self.validate = Mock()
         self.convert = Mock(side_effect=self.write_video)
         for name, method in [
             ("convert", self.convert),
+            ("validate", self.validate),
             ("inspect", Mock(return_value=(192, self.info, 1080))),
         ]:
             ctx = patch.object(worker.media, name, method)
@@ -265,19 +267,67 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(len(self.posts), 1)
 
     def test_outage_after_remux_reuses_the_staged_file(self):
+        self.poll()
+        self.rows.append(self.row)
+        self.interrupt_after_remux()
+        self.assertEqual(self.job()["status"], "active")
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.convert.assert_called_once()
+        self.assertEqual(len(self.posts), 1)
+
+    def interrupt_after_remux(self):
         def outage(endpoint, *args, **kwargs):
             if endpoint == "language":
                 raise TimeoutError
             return self.api(endpoint, *args, **kwargs)
 
         self.app.api.side_effect = outage
-        self.start()
-        self.assertEqual(self.job()["status"], "active")
-        self.app.api.side_effect = self.api
         self.poll()
-        self.assertEqual(self.job()["status"], "complete")
-        self.convert.assert_called_once()
-        self.assertEqual(len(self.posts), 1)
+        self.app.api.side_effect = self.api
+        return Path(self.job()["items"][0]["output"])
+
+    def test_truncated_stage_never_reaches_import(self):
+        self.poll()
+        self.rows.append(self.row)
+        staged = self.interrupt_after_remux()
+        staged.write_bytes(b"")
+        self.poll()
+        self.assertFalse(self.posts)
+        self.assertEqual(self.job()["status"], "review")
+        self.assertTrue(staged.exists())
+
+    def test_staged_file_changed_during_validation_never_reaches_import(self):
+        self.poll()
+        self.rows.append(self.row)
+        staged = self.interrupt_after_remux()
+        self.validate.side_effect = lambda *args: staged.write_bytes(b"shortened")
+        self.poll()
+        self.assertFalse(self.posts)
+        self.assertIn("changed before import", self.job()["reason"])
+
+    def test_recheck_media_on_reuse_even_when_size_matches(self):
+        self.poll()
+        self.rows.append(self.row)
+        staged = self.interrupt_after_remux()
+        self.validate.side_effect = worker.Review("lost chapters")
+        self.poll()
+        self.validate.assert_called_once_with(self.pl, staged, self.info, unittest.mock.ANY)
+        self.assertFalse(self.posts)
+        self.assertIn("lost chapters", self.job()["reason"])
+
+    def test_linked_stage_is_never_reused(self):
+        self.poll()
+        self.rows.append(self.row)
+        staged = self.interrupt_after_remux()
+        other = staged.with_suffix(".other")
+        staged.rename(other)
+        staged.symlink_to(other)
+        self.poll()
+        self.assertFalse(self.posts)
+        self.assertEqual(self.job()["status"], "review")
+        self.assertTrue(staged.is_symlink())
+        self.assertEqual(other.read_bytes(), b"video")
 
     def test_slow_import_is_not_a_failure(self):
         def slow(endpoint, *args, **kwargs):
@@ -317,7 +367,7 @@ class WorkerTests(unittest.TestCase):
         """Preview an old completion and approve its plan before the first live poll."""
         self.rows.append(self.row)
         report = worker.poll(self.app, replace(self.cfg, dry_run=True), Mock())
-        self.request("approve", items=report[0]["items"])
+        self.request("approve", items=report[0]["items"], identity=report[0]["identity"])
 
     def test_approved_plan_runs_despite_the_baseline(self):
         self.approve()
@@ -337,13 +387,50 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(self.job()["items"][0]["playlist"].endswith("00002.mpls"))
         self.assertFalse(self.posts)
 
+    def test_crash_before_review_cannot_activate_a_changed_plan(self):
+        self.approve()
+        self.pl.unlink()
+        make_pl(self.bd, 2, (1, 6001))
+        save = worker.save
+
+        def crash_before_review(path, value):
+            if isinstance(value, dict) and value.get("status") == "review":
+                raise SystemExit
+            save(path, value)
+
+        with (
+            patch.object(worker, "save", side_effect=crash_before_review),
+            self.assertRaises(SystemExit),
+        ):
+            self.poll()
+        self.poll()
+        self.assertFalse(self.posts)
+        self.convert.assert_not_called()
+        self.assertEqual(self.job()["status"], "review")
+
+    def test_approval_does_not_follow_a_change_of_app(self):
+        self.approve()
+        self.app.url = "https://replacement.invalid/api/v3/"
+        self.poll()
+        self.assertIn("queue changed", self.job()["reason"])
+        self.assertFalse(self.posts)
+        self.convert.assert_not_called()
+
+    def test_approval_detects_new_cut_under_same_filename(self):
+        self.approve()
+        make_pl(self.bd, 1, (2, 6000))
+        make_clip(self.bd, 2)
+        self.poll()
+        self.assertFalse(self.posts)
+        self.assertIn("since approval", self.job()["reason"])
+
     def choose(self, held, number):
         offered = held["choices"]
         path = next(
             p["playlist"] for p in offered["playlists"] if p["playlist"].endswith(f"{number}.mpls")
         )
-        items = [{**offered["targets"][0], "playlist": path}]
-        self.request("choose", items=items, choices=offered)
+        items = web.chosen(held, {offered["targets"][0]["name"]: path})
+        self.request("choose", items=items, choices=offered, identity=held["identity"])
 
     def test_chosen_playlist_settles_an_ambiguous_match(self):
         make_pl(self.bd, 2, (2, 5999))
@@ -356,7 +443,87 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(self.convert.call_args.args[0].name.endswith("2.mpls"))
         self.assertNotIn("choices", self.job())
 
-    def test_another_choice_discards_the_staged_file(self):
+    def test_choice_rejects_reassigned_movie(self):
+        make_pl(self.bd, 2, (2, 5999))
+        self.start()
+        self.choose(self.job(), 1)
+        self.row["movieId"] = 2
+        self.poll()
+        self.assertFalse(self.posts)
+        self.convert.assert_not_called()
+        self.assertEqual(self.job()["status"], "review")
+
+    def test_dry_run_choice_rejects_changed_release_with_same_target(self):
+        make_pl(self.bd, 2, (2, 5999))
+        self.rows.append(self.row)
+        held = worker.poll(self.app, replace(self.cfg, dry_run=True), Mock())[0]
+        self.choose(held, 1)
+        self.row["title"] = "Another release"
+        self.poll()
+        self.assertIn("queue changed", self.job()["reason"])
+        self.request("retry")
+        self.poll()
+        self.assertIn("distinct cuts", self.job()["reason"])
+        self.assertFalse(self.posts)
+        self.convert.assert_not_called()
+
+    def test_dry_run_choice_rechecks_library_metadata(self):
+        make_pl(self.bd, 2, (2, 5999))
+        self.rows.append(self.row)
+        held = worker.poll(self.app, replace(self.cfg, dry_run=True), Mock())[0]
+        self.choose(held, 1)
+        self.film["title"] = "Replacement"
+        self.poll()
+        self.assertFalse(self.posts)
+        self.assertEqual(self.job()["status"], "review")
+
+    def test_choice_detects_new_cut_under_same_filename(self):
+        make_pl(self.bd, 2, (2, 5999))
+        make_clip(self.bd, 2)
+        self.start()
+        self.choose(self.job(), 1)
+        make_pl(self.bd, 1, (2, 6000))
+        self.poll()
+        self.assertFalse(self.posts)
+        self.assertEqual(self.job()["status"], "review")
+
+        self.request("retry")
+        self.poll()
+        self.assertNotIn("picks", self.job())
+        self.assertIn("distinct cuts", self.job()["reason"])
+        self.assertFalse(self.posts)
+
+    def test_choice_survives_outage_after_remux(self):
+        make_pl(self.bd, 2, (2, 5999))
+        self.start()
+        self.choose(self.job(), 1)
+        self.interrupt_after_remux()
+        self.assertNotIn("output", self.job()["picks"][0])
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.convert.assert_called_once()
+        self.validate.assert_called_once()
+        self.assertEqual(len(self.posts), 1)
+
+    def test_replanning_preserves_untracked_files(self):
+        make_pl(self.bd, 2, (2, 5999))
+        make_clip(self.bd, 2)
+        self.start()
+        self.choose(self.job(), 1)
+        staged = self.interrupt_after_remux()
+        extras = [staged.parent / name for name in ("notes.txt", "unrelated.mkv")]
+        for path in extras:
+            path.write_text("keep")
+        self.validate.side_effect = worker.Review("runtime mismatch")
+        self.poll()
+        self.assertEqual(self.job()["status"], "review")
+        self.choose(self.job(), 2)
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertEqual([p.read_text() for p in extras], ["keep", "keep"])
+        self.assertFalse(staged.exists())
+
+    def fail_chosen_import(self):
         make_pl(self.bd, 2, (2, 5999))
         make_clip(self.bd, 2)
         self.start()
@@ -371,6 +538,23 @@ class WorkerTests(unittest.TestCase):
         self.poll()
         self.assertIn("command failed", self.job()["reason"])
         self.app.api.side_effect = self.api
+
+    def test_retry_chosen_import_reuses_only_the_validated_file(self):
+        self.fail_chosen_import()
+        self.assertNotIn("command", self.job()["picks"][0])
+        self.commands = [{"name": "ManualImport", "status": "running"}]
+        self.request("retry")
+        self.poll()
+        self.assertEqual(len(self.posts), 1)
+        self.commands.clear()
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertEqual(len(self.posts), 2)
+        self.convert.assert_called_once()
+        self.validate.assert_called_once()
+
+    def test_another_choice_discards_the_staged_file(self):
+        self.fail_chosen_import()
         self.choose(self.job(), 1)
         self.poll()
         self.assertEqual(self.job()["status"], "complete")
@@ -394,7 +578,7 @@ class WorkerTests(unittest.TestCase):
         self.start()
         held = self.job()
         item = {**held["choices"]["targets"][0], "playlist": str(other)}
-        self.request("choose", items=[item], choices=held["choices"])
+        self.request("choose", items=[item], choices=held["choices"], identity=held["identity"])
         self.poll()
         self.assertIn("left the download", self.job()["reason"])
         self.convert.assert_not_called()
@@ -417,6 +601,23 @@ class WorkerTests(unittest.TestCase):
                 worker.plan(self.tv, [row], self.cfg)
             targets = held.exception.choices["targets"]
             self.assertEqual([t["name"][-6:] for t in targets], names)
+
+    def test_episode_choice_must_still_match_the_catalog_and_queue(self):
+        make_pl(self.bd, 2, (2, 5999))
+        row = dict(self.row, title="Series.S01E01", seriesId=2, seasonNumber=1, episodeId=11)
+        series = {"title": "Series", "runtime": 100, "seriesType": "standard"}
+        episode = {"id": 11, "episodeNumber": 1, "seasonNumber": 1, "hasFile": False}
+        self.tv.api = Mock(side_effect=[series, [episode]] * 4)
+        with self.assertRaises(worker.Review) as error:
+            worker.plan(self.tv, [row], self.cfg)
+        held = {"choices": error.exception.choices}
+        picks = web.chosen(held, {"Series - S01E01": str(self.pl)})
+        self.assertEqual(worker.plan(self.tv, [row], self.cfg, picks), picks)
+        with self.assertRaisesRegex(worker.Review, "episode changed"):
+            worker.plan(self.tv, [dict(row, episodeId=12)], self.cfg, picks)
+        episode["episodeNumber"] = 2
+        with self.assertRaisesRegex(worker.Review, "episode changed"):
+            worker.plan(self.tv, [row], self.cfg, picks)
 
     def test_retry_matches_again(self):
         extra = make_pl(self.bd, 2, (2, 5999))

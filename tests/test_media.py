@@ -91,6 +91,13 @@ class MediaTests(unittest.TestCase):
             self.fake_mkvmerge(0)
         self.assertFalse(list(self.root.glob("output*")))
 
+    def test_preserve_untracked_partial(self):
+        partial = self.out.with_suffix(".partial")
+        partial.write_bytes(b"preserve")
+        with self.assertRaisesRegex(Review, "partial file"):
+            media.convert(self.pl, self.out, self.info, Mock())
+        self.assertEqual(partial.read_bytes(), b"preserve")
+
     def test_reject_unexpected_stage(self):
         self.out.write_bytes(b"preserve")
         with self.assertRaises(Review):
@@ -174,6 +181,7 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(height, 1080)
         self.assertEqual(sum(c["num_entries"] for c in info["chapters"]), 2)
         self.assertEqual(media.convert(self.pl, self.out, info, Mock()), [])
+        media.validate(self.pl, self.out, info, Mock())
         audio = [t for t in media.identify(self.out, Mock())["tracks"] if t["type"] == "audio"]
         self.assertEqual(len(audio), 2)
         self.assertGreater(self.out.stat().st_size, 0)

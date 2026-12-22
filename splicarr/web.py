@@ -1,6 +1,7 @@
 """Optional single-admin interface for trusted networks."""
 
 import base64
+import hashlib
 import hmac
 import json
 import os
@@ -38,6 +39,11 @@ def load(file):
         return None, 0
 
 
+def revision(job):
+    # Detect changes to hidden queue IDs and playlist cuts as well as visible fields.
+    return hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()
+
+
 def jobs(cfg):
     for app in APPS:
         name = app.lower()
@@ -61,6 +67,7 @@ def jobs(cfg):
                 picks = request.get("items") or job.get("picks") or []
                 yield {
                     "id": job["id"],
+                    "revision": revision(job),
                     "request": action,
                     "app": name,
                     "preview": dry,
@@ -177,7 +184,14 @@ def act(body):
         wanted = {"approve": (True, "planned"), "retry": (False, "review")}.get(str(action))
         return (job["preview"], job["status"]) == wanted
 
-    job = next((j for j in jobs(cfg) if j["id"] == body.get("id") and allowed(j)), None)
+    job = next(
+        (
+            j
+            for j in jobs(cfg)
+            if j["id"] == body.get("id") and j["revision"] == body.get("revision") and allowed(j)
+        ),
+        None,
+    )
     record = {}
     if job:
         # Read the full record again. The browser never gets its internal IDs.
@@ -186,9 +200,17 @@ def act(body):
         record = next(
             (r for r in (data if job["preview"] else [data]) if r and r["id"] == job["id"]), {}
         )
-    if not record or [shown(i) for i in record.get("items", [])] != body.get("items"):
+    if (
+        not record
+        or revision(record) != body.get("revision")
+        or [shown(i) for i in record.get("items", [])] != body.get("items")
+    ):
         raise ValueError("This release changed. Refresh and check it again.")
     request = {"action": action}
+    if action in ("approve", "choose"):
+        if not record.get("identity"):
+            raise ValueError("Refresh this release before deciding.")
+        request["identity"] = record["identity"]
     if action == "approve":
         request["items"] = record["items"]
     if action == "choose":
@@ -205,16 +227,23 @@ def chosen(record, picks):
     """Turn {name: playlist} into plan items, using only what the worker offered."""
     offered = record.get("choices") or {"targets": [], "playlists": []}
     names = [t["name"] for t in offered["targets"]]
-    playlists = [p["playlist"] for p in offered["playlists"]]
+    playlists = {p["playlist"]: p.get("cut") for p in offered["playlists"]}
     if (
         not isinstance(picks, dict)
         or not picks
-        or any(name not in names or playlist not in playlists for name, playlist in picks.items())
+        or any(
+            name not in names or not isinstance(playlist, str) or not playlists.get(playlist)
+            for name, playlist in picks.items()
+        )
     ):
         raise ValueError("Choose a listed playlist.")
     if len(set(picks.values())) != len(picks):
         raise ValueError("Choose a different playlist for each episode.")
-    return [{**t, "playlist": picks[t["name"]]} for t in offered["targets"] if t["name"] in picks]
+    return [
+        {**t, "playlist": picks[t["name"]], "cut": playlists[picks[t["name"]]]}
+        for t in offered["targets"]
+        if t["name"] in picks
+    ]
 
 
 class Handler(BaseHTTPRequestHandler):

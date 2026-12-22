@@ -253,6 +253,7 @@ async function act(j, button) {
   try {
     const r = await api("jobs", {
       id: j.id,
+      revision: j.revision,
       action: button.dataset.act,
       items: j.items,
       ...(choosing && { picks }),

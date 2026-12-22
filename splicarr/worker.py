@@ -9,7 +9,16 @@ from functools import partial
 from pathlib import Path
 
 from . import media
-from .disc import Later, Review, check_source, discover, require
+from .disc import (
+    Later,
+    Review,
+    StaleSelection,
+    check_source,
+    cut_id,
+    discover,
+    parse,
+    require,
+)
 
 PATIENCE = 24 * 3600
 
@@ -70,10 +79,20 @@ def plan(app, rows, cfg, picks=None):
     require(discs or not picks, "disc left the download")
     if not discs:
         return []
-    items = picks or app.plan(rows, discs, root)
+    items = app.plan(rows, discs, root, picks)
+    folders = {disc / "PLAYLIST" for disc in discs}
     for item in items:
-        require(Path(item["playlist"]).parents[1] in discs, "playlist left the download")
-        check_source(Path(item["playlist"]))
+        path = Path(item["playlist"])
+        if path.parent not in folders:
+            raise StaleSelection("playlist left the download")
+        if not path.is_file() or path.suffix != ".mpls":
+            raise StaleSelection("playlist missing")
+        cuts = parse(path)
+        cut = cut_id(cuts)
+        if picks and item.get("cut") != cut:
+            raise StaleSelection("chosen playlist changed")
+        check_source(path, cuts)
+        item["cut"] = cut
     return items
 
 
@@ -134,14 +153,23 @@ def publish(app, job, item, cfg, persist, heartbeat):
         folder.mkdir(mode=0o750, exist_ok=True)
         output = folder / (item["name"] + f" - {height}p BluRay REMUX.mkv")
         require(output.parent == folder, "unsafe filename")
-        # Conversion names a file only after validation, so a recorded one is ready to import.
-        if item.get("output") != str(output) or not output.is_file():
+        require(output.resolve() == output and not output.is_symlink(), "unsafe staging path")
+        if item.get("output") == str(output) and output.exists():
+            require(output.is_file(), "invalid staged file")
+            staged = output.stat()
+            require(
+                staged.st_size > 0 and staged.st_size == item.get("size", staged.st_size),
+                "staged file size changed",
+            )
+            media.validate(source, output, info, heartbeat)
+        else:
             if shutil.disk_usage(cfg.stage).free <= size * 1.15 + cfg.reserve:
                 raise Later("low staging space")
             if job.pop("reason", None):
                 persist()
             warnings = media.convert(source, output, info, heartbeat)
-            item.update(output=str(output), warnings=warnings)
+            staged = output.stat()
+            item.update(output=str(output), warnings=warnings, size=staged.st_size)
             persist()
         tags = [
             t["properties"].get("language", "und") for t in info["tracks"] if t["type"] == "audio"
@@ -150,7 +178,17 @@ def publish(app, job, item, cfg, persist, heartbeat):
         body = app.payload(item, job["token"], remote, height, app.languages(tags))
         check_queue(app, job, app.queue().get(job["token"], []))
         require(not app.existing(item), "library file appeared during remux")
-        item.update(submitting=True, size=output.stat().st_size)
+        if cut_id(parse(source)) != item["cut"]:
+            raise StaleSelection("playlist changed during remux")
+        current = output.lstat()
+        require(
+            output.resolve() == output
+            and os.path.samestat(current, staged)
+            and current.st_size == staged.st_size
+            and current.st_mtime_ns == staged.st_mtime_ns,
+            "staged file changed before import",
+        )
+        item.update(submitting=True, size=staged.st_size)
         persist()
         item["command"] = app.api("command", body)["id"]
         persist()
@@ -159,14 +197,16 @@ def publish(app, job, item, cfg, persist, heartbeat):
 
 def identity(rows, app):
     fields = ("outputPath", app.id_field, "downloadClient", "seasonNumber", "episodeId", "title")
-    return sorted({json.dumps([r.get(k) for k in fields]) for r in rows})
+    # Library IDs are local to an app. A preview can predate the first live baseline.
+    return [app.url, *sorted({json.dumps([r.get(k) for k in fields]) for r in rows})]
 
 
 def check_queue(app, job, rows):
     """The app's queue is empty after a restart. A different release never changes back."""
     if not ready(rows):
         raise Later("waiting for the release in the app's queue")
-    require(identity(rows, app) == job["identity"], "queue changed")
+    if identity(rows, app) != job["identity"]:
+        raise StaleSelection("queue changed")
 
 
 def pending(job):
@@ -174,23 +214,25 @@ def pending(job):
 
 
 def match(item):
-    return {k: item[k] for k in ("target", "episode", "playlist", "name") if k in item}
+    return {k: item[k] for k in ("target", "episode", "playlist", "name", "cut") if k in item}
 
 
 def adopt(job, items, folder):
     """Switch to a new plan. Keep results and staged files that still belong to it."""
     staged = pending(job)
-    done = [i for i in job.get("items", []) if i.get("done") and match(i) not in items]
-    job["items"] = done + [next((o for o in staged if match(o) == i), i) for i in items]
+    previous = job.get("items", [])
+    done = [i for i in previous if i.get("done") and match(i) not in items]
+    planned = [next((o for o in previous if match(o) == i), dict(i)) for i in items]
+    keep = {i.get("output") for i in planned}
+    require(folder.resolve() == folder, "invalid staging directory")
+    for old in staged:
+        if old.get("output") not in keep:
+            discard(old, folder)
+    job["items"] = done + planned
     job["status"] = "active"
     job.pop("replan", None)
     if "picks" not in job:
         job.pop("choices", None)
-    keep = {i.get("output") for i in pending(job)}
-    require(folder.resolve() == folder, "invalid staging directory")
-    for file in folder.glob("*"):
-        if str(file) not in keep:
-            file.unlink()
 
 
 def process(app, job, rows, cfg, persist, heartbeat):
@@ -200,12 +242,18 @@ def process(app, job, rows, cfg, persist, heartbeat):
             publish(app, job, item, cfg, persist, heartbeat)
     if "items" not in job or pending(job):
         check_queue(app, job, rows)
+        if "picks" in job:
+            # Older jobs may have saved remux or submission fields in the selection.
+            job["picks"] = [match(i) for i in job["picks"]]
         items = plan(app, rows, cfg, job.get("picks"))
         if "items" not in job or job.get("replan"):
+            # Until a review hold is durable, a restart must still see the original approval.
+            if "approved" in job and job["approved"] != items:
+                job.setdefault("items", items)
+                raise Review("match changed since approval, check the new plan")
             adopt(job, items, folder)
-            approved = job.pop("approved", None)
+            job.pop("approved", None)
             persist()
-            require(approved in (None, items), "match changed since approval, check the new plan")
         require(all(match(i) in items for i in pending(job)), "match changed on restart")
         for item in pending(job):
             heartbeat()
@@ -254,12 +302,14 @@ def apply_requests(app, jobs, groups, cfg):
                 item.pop("command", None)
             for field in ("reason", "since", "errors", "approved"):
                 job.pop(field, None)
-            if key in tokens:
-                job["identity"] = identity(groups[tokens[key]], app)
-            job.update(status="active", replan=True)
             if decided:
+                # A decision belongs to the queue the reviewer saw, even across dry runs.
+                job["identity"] = request.get("identity")
                 for field in ("picks", "choices"):
                     job.pop(field, None)
+            elif key in tokens and not job.get("picks"):
+                job["identity"] = identity(groups[tokens[key]], app)
+            job.update(status="active", replan=True)
             if action == "approve":
                 job["approved"] = request["items"]
             if action == "choose":
@@ -274,7 +324,11 @@ def preview(app, groups, cfg):
     for token, rows in groups.items():
         if not ready(rows):
             continue
-        job = {"id": ticket(app.app, token), "label": rows[0].get("title", "")[:120]}
+        job = {
+            "id": ticket(app.app, token),
+            "label": rows[0].get("title", "")[:120],
+            "identity": identity(rows, app),
+        }
         try:
             items = plan(app, rows, cfg)
             if not items:
@@ -332,6 +386,9 @@ def poll(app, cfg, heartbeat):
             process(app, job, rows, cfg, persist, heartbeat)
         except Review as error:
             job.update(status="review", reason=str(error))
+            if isinstance(error, StaleSelection):
+                job.pop("picks", None)
+                job.pop("choices", None)
             if error.choices:
                 job["choices"] = error.choices
             persist()
