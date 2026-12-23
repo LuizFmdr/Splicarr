@@ -84,8 +84,9 @@ def locate(rows, remote, local):
 
 def plan(app, rows, cfg, picks=None, raw=None):
     root = locate(rows, app.endpoint.downloads, cfg.downloads)
-    require(root.suffix.lower() != ".iso", "ISO requires review")
-    discs = discover(root) if root.is_dir() else []
+    image = root.suffix.lower() == ".iso"
+    require(not (image and root.is_symlink()), "linked ISO image")
+    discs = discover(root) if image or root.is_dir() else []
     require(discs or not picks, "disc left the download")
     if not discs:
         return []
@@ -294,7 +295,7 @@ def check_raw(app, job, cfg, rows):
         "the queue shows another state or movie for this download",
     )
     root = locate([raw["row"]], app.endpoint.downloads, cfg.downloads)
-    clip = root / "BDMV" / "STREAM" / (raw["clip"] + ".m2ts")
+    clip = root if root.is_file() else root / "BDMV" / "STREAM" / (raw["clip"] + ".m2ts")
     require(
         clip.is_file() and clip.stat().st_size == raw["file"]["size"],
         "the download no longer holds the stream Radarr imported",
@@ -491,7 +492,7 @@ def reopen(app, raw, old):
 
 
 def find_raw_imports(app, cfg, file, excluded, jobs):
-    """Radarr can finish a download and import a bare stream from the disc between two polls."""
+    """Radarr can finish a download and import a bare stream or image between two polls."""
     seen = json.loads(file.read_text())
     events = app.api("history/since", date=seen[0])
     events = [e for e in events if [e["date"], e["id"]] > seen]

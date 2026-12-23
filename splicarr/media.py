@@ -13,6 +13,7 @@ from .disc import (
     SECTOR,
     Review,
     check_source,
+    image_of,
     is_dvd,
     is_navigation,
     length,
@@ -68,7 +69,8 @@ def identify_dvd(playlist, heartbeat):
     command = ["ffprobe", "-v", "error", "-of", "json", "-show_streams", "-show_data"]
     # FFmpeg skips opening cells under a second unless told otherwise.
     command += ["-count_packets", "-f", "dvdvideo", "-trim", "0"]
-    command += ["-title", str(title_number(playlist)), "-i", str(playlist.parent)]
+    disc = playlist.parent
+    command += ["-title", str(title_number(playlist)), "-i", str(image_of(disc) or disc)]
     streams = json.loads(run(command, heartbeat))["streams"]
     title = read_title(playlist)
 
