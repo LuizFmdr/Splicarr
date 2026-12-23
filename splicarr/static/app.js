@@ -184,7 +184,9 @@ const actions = {
 };
 function actionButton(j, name, ico, label, spoken = label) {
   return (
-    '<button class="btn" data-act="' +
+    '<button class="btn' +
+    (name === "approve" ? " primary" : "") +
+    '" data-act="' +
     name +
     '" aria-label="' +
     esc(spoken + " " + j.label) +
@@ -267,6 +269,16 @@ async function act(j, button) {
       return;
     }
   }
+  const replacing = name === "retry" && Boolean(j.replaces);
+  if (
+    replacing &&
+    !confirm(
+      "Replace this raw import with an MKV?\n\n" +
+        j.replaces +
+        "\n\nSplicarr checks the release again. If one playlist matches, or you already chose one, it goes ahead without asking again. Radarr moves the raw file to its recycle bin, or deletes it if there is none. The download is not touched.",
+    )
+  )
+    return;
   button.disabled = true;
   try {
     const r = await api("jobs", {
@@ -278,6 +290,7 @@ async function act(j, button) {
             revision: j.revision,
             items: j.items,
             ...(choosing && { picks, requestId: j.requestId }),
+            ...(replacing && { replace: true }),
           }),
     });
     await reload();
@@ -304,7 +317,7 @@ function detail(j) {
       " · " +
       (j.preview ? "Dry run" : "Live") +
       " · " +
-      badges[j.status][2] +
+      badge(j)[2] +
       (j.reason ? '<p class="warn">' + esc(j.reason) + "</p>" : "") +
       (note(j) ? "<p>" + note(j) + "</p>" : "") +
       meter(j) +
@@ -341,7 +354,7 @@ function detail(j) {
           ? j.preview
             ? "<p>Dry runs check this release again at every poll.</p>"
             : j.replaces
-              ? "<p>The raw import stays in place until you approve or choose a playlist. After that, Retry sends the same replacement again. Otherwise it only checks the release again.</p>"
+              ? "<p>Retry asks you to confirm and checks the release again. If one playlist matches, or you already chose one, it replaces the raw import without a separate approval.</p>"
               : "<p>Check the importing app’s history first. Retry matches the release again, reuses a finished MKV and never replaces a library file.</p>"
           : j.status === "planned"
             ? j.preview
@@ -370,6 +383,9 @@ const badges = {
   review: ["review", "warn", "Review"],
   complete: ["check", "good", "Completed"],
 };
+// A live plan is a raw import that goes no further until it is approved.
+const badge = (j) =>
+  j.status === "planned" && !j.preview ? ["review", "warn", "Needs approval"] : badges[j.status];
 const rank = (j) => Object.keys(badges).indexOf(j.status);
 const next = (a, b) =>
   rank(a) - rank(b) || (a.eta || Infinity) - (b.eta || Infinity) || a.updated - b.updated;
@@ -493,7 +509,7 @@ function rows() {
       .map((j, n) => {
         const [ico, color, label] = j.request
           ? ["clock", "", actions[j.request][2]]
-          : badges[j.status];
+          : badge(j);
         const hint =
           j.reason || note(j) || (j.items.find((i) => !i.done) || j.items[0])?.name || "";
         return (
