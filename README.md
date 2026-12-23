@@ -50,36 +50,45 @@ The web UI saves configuration, including API keys in plain text, in `/state/pri
 
 ## Subtitle check
 
-Splicarr can also check the external subtitles in your library against the sound of their videos. This part is off by default and separate from disc processing. It works with subtitles from [Bazarr](https://www.bazarr.media/) or any other source.
+Splicarr can also check the external subtitles in your library against the sound of their videos. This part is off by default and separate from disc processing. It works with subtitles from [Bazarr](https://www.bazarr.media/) or any other source. Bazarr can stay the first tool: Splicarr [waits until it has finished](#together-with-bazarr) and changes a file only when a problem remains.
 
 | Finding | What **fix** mode does |
 | --- | --- |
 | Shifted, drifting, or off from some point onward | Moves the lines with [LAPSE](https://github.com/Schwponaco-org/lapse). When the subtitle has to jump back, Splicarr picks the pause where the jump fits, because LAPSE can cut a few lines early. |
-| Belongs to another episode | Looks for the right subtitle among the other episodes in the folder and puts it in place. If none fits, it asks Bazarr to blacklist the download and get another one, up to three times. |
+| Belongs to another episode | Looks for the right subtitle among the other episodes in the folder and puts it in place. If none fits, it has Bazarr [get another one](#together-with-bazarr), up to three times. |
 | Segments missing or in another order, for example a file for a whole broadcast next to videos of single cartoons | With `WHISPER_URL` set, finds the subtitle in the folder that has the words, cuts out the lines this video needs and moves each segment to where it is said. Lines that are not said in the video are left out. |
 | Unclear from the sound alone | With `WHISPER_URL` set, compares the words with a transcript. That settles most of these files, including subtitles with several jumps or the wrong speed. |
 | Still unclear | Nothing. The file is listed for you to look at. |
 
-A subtitle counts as wrong only when it clearly matches a different video in the same folder, or when the transcript is in its language and hardly any words match. A repair made from the sound is measured again and dropped unless it lands within 0.3 seconds. A repair made from a transcript has to place at least 80% of the lines it was not based on within half a second. When segments are moved or cut out, Splicarr listens again while a sample of the lines is shown, and at least half of their words must be said right then. The report names the file the lines came from, how many fit and how much speech has no line. The first original of each file is kept under `/state/replaced`. Use **Undo** on the Subtitles page or put it back by hand, and Splicarr leaves that file alone.
+A subtitle counts as wrong only when it clearly matches a different video in the same folder, or when the transcript is in its language and hardly any words match. A repair made from the sound is measured again and dropped unless it lands within 0.3 seconds. A repair made from a transcript has to place at least 80% of the lines it was not based on within half a second. When segments are moved or cut out, Splicarr listens again while a sample of the lines is shown, and at least half of their words must be said right then. The report names the file the lines came from, how many fit and how much speech has no line. The original of each file is kept under `/state/replaced`. When something else replaces a repaired file, such as an upgrade in Bazarr, the new file is checked again and becomes the original. The older one stays next to it with a number added to its name. Use **Undo** on the Subtitles page or put it back by hand, and Splicarr leaves that file alone.
 
 Subtitle tracks inside the video are ignored on purpose. Many external files are extracted from them and share their mistakes.
 
 The transcript needs a Whisper server that speaks the [Wyoming protocol](https://github.com/OHF-Voice/wyoming), such as the one Home Assistant uses for voice. It works only when the soundtrack and the subtitle are in the same language. Allow one to two minutes per unclear episode on a small GPU.
 
-Set `SUBTITLES=check` first, mount the library at the same paths Bazarr uses and read the report. Use `fix` with a writable library mount once you agree with it. With `fix` on, turn off automatic synchronization in Bazarr so that only one tool moves the lines.
+Set `SUBTITLES=check` first, mount the library at the same paths Bazarr uses and read the report. Use `fix` with a writable library mount once you agree with it. Bazarr's automatic synchronization can stay on when `BAZARR_URL` is set.
 
 ```sh
 docker exec splicarr python3 -m splicarr subtitles
 docker exec splicarr python3 -m splicarr subtitles "/tv/Example Show/Season 01"
 ```
 
-The first command prints the findings. The second checks one folder now. Splicarr looks for new files about every 10 minutes and starts with the newest. The first pass reads the audio of every video that has an external subtitle, so a large library can take days. Videos without any external subtitle are not touched, even when another file has their lines.
+The first command prints the findings. The second checks one folder now. Splicarr looks for new files about every 10 minutes and starts with the newest. The first pass reads the audio of every video that has an external subtitle, so a large library can take days. To check only new files, set `SUBTITLES_SINCE` to today's date, for example `2026-12-31`. Splicarr then skips subtitles it has not checked before when neither they nor their videos changed since that day. The second command above ignores the date. Videos without any external subtitle are not touched, even when another file has their lines.
 
 The web interface shows the same findings under **Activity → Subtitles**. Files that need a look come first, then the repaired ones. Files that are `ok` are only counted. Select a file to read the whole reason.
 
 **Undo** puts the first original of a `fixed` file back and sets its status to `restored`. Splicarr refuses when the video or the subtitle changed after the repair, when one of them or the original is gone, and while it checks that folder. There is no **Undo** unless `SUBTITLES=fix` is set and the library mount is writable. It is also missing for files that Bazarr has replaced, because their original is the one that was wrong.
 
-Statuses are `ok`, `off` (would be moved), `wrong` (another episode), `unmatched` (another episode, no replacement here and no Bazarr set), `fixed`, `requested` (asked Bazarr for another one), `waiting` (the provider is paused, asked again later), `unsure` (seems right, speech too unclear to move it), `suspect` (no clear match with any video in the folder), `held` (a repair did not check out or Bazarr could not help), `restored` and `failed`. Shows with constant music, laughter or little dialogue often end up `unsure`. Forced subtitles are skipped. Two languages are never mixed.
+Statuses are `ok`, `off` (would be moved), `wrong` (another episode), `unmatched` (another episode, no replacement here and no Bazarr set), `fixed`, `requested` (asked Bazarr for another one), `waiting` (Bazarr is unavailable, its provider is paused or it finds no other subtitle, asked again after six hours), `unsure` (seems right, speech too unclear to move it), `suspect` (no clear match with any video in the folder), `held` (a repair did not check out or Bazarr could not help), `restored` and `failed`. Shows with constant music, laughter or little dialogue often end up `unsure`. Forced subtitles are skipped. Two languages are never mixed.
+
+### Together with Bazarr
+
+Set `BAZARR_URL` and put the API key in the key file. Both tools can then stay on, including Bazarr's synchronization and upgrades. Use Bazarr 1.5.4 or newer, because older versions do not show their running syncs.
+
+- **Waiting.** A new file is left alone for two minutes and for as long as Bazarr has a job queued or running that names it, such as a sync. If the sync is off, skipped or failed, there is no such job and the check starts. Splicarr looks again right before it writes. If the file changed or Bazarr has started on it, nothing is written and the file is checked again later.
+- **Good files stay as they are.** Splicarr steps in only when the result is still out of sync, belongs to another episode or misses segments.
+- **Wrong files.** Splicarr first has Bazarr list the subtitles it could download. If there is no other one, the current file stays. Otherwise it is blacklisted, which makes Bazarr delete it and search again. If nothing arrives within an hour, for example because of Bazarr's minimum score, the original is put back. An hour later Splicarr picks from the list itself, preferably a release that has the episode title in its name, and has Bazarr download it over the old file. Whatever arrives is checked too.
+- **Outages.** While Bazarr does not answer, Splicarr checks nothing and tries again after 10 minutes.
 
 ## Command-line dry run
 
@@ -124,7 +133,8 @@ For continuous monitoring, replace `--rm --name splicarr-check` with `-d --name 
 | `DRY_RUN` | `true` | Only `false` enables remux and import. |
 | `SUBTITLES` | `off` | `check` reports subtitle problems, `fix` repairs them. Independent of `DRY_RUN`. |
 | `LIBRARY` | `/library` | Library directories, separated by colons. Used by the subtitle check and to keep external subtitles when a [raw import](#raw-imports-in-radarr) is replaced. |
-| `BAZARR_URL`, `BAZARR_KEY_FILE` | empty, `/keys/bazarr` | Optional. Lets `fix` replace a wrong download. Bazarr must see the library at the same paths. |
+| `SUBTITLES_SINCE` | empty | Optional date such as `2026-12-31`. Skips files that have not changed since then and were never checked. |
+| `BAZARR_URL`, `BAZARR_KEY_FILE` | empty, `/keys/bazarr` | Optional. Makes the check [wait for Bazarr](#together-with-bazarr) and lets `fix` replace a wrong download. Bazarr must see the library at the same paths. |
 | `WHISPER_URL` | empty | Optional Wyoming speech-to-text server, for example `tcp://whisper:10300`. |
 | `POLL_SECONDS` | 90 | Time between polls, at least 10 seconds. One worker processes jobs serially. |
 | `GRACE_SECONDS` | 120 | Live delay after first seeing completion, giving native import a chance. |
