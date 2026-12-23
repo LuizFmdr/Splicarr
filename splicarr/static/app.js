@@ -603,7 +603,7 @@ const verdicts = {
   unmatched: ["review", "warn", "The subtitle belongs to another episode, and there is no replacement."],
   off: ["review", "warn", "The lines are out of sync. SUBTITLES=fix moves them."],
   unsure: ["review", "warn", "The subtitle seems right, but the speech is too unclear to move it."],
-  waiting: ["clock", "warn", "The subtitle provider is paused. Splicarr asks again later."],
+  waiting: ["clock", "warn", "Bazarr has no other subtitle to offer now. Splicarr asks again later."],
   fixed: ["check", "good", "Splicarr repaired this file."],
   requested: ["download", "", "Splicarr asked Bazarr for another subtitle."],
   restored: ["undo", "", "The original is back in place. Splicarr leaves this file alone."],

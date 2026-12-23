@@ -3,6 +3,7 @@
 import json
 import os
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -38,6 +39,7 @@ class Subtitles:
     bazarr_url: str
     bazarr_key_file: Path
     whisper_url: str
+    since: float = 0
 
 
 def path(key, default, values=os.environ):
@@ -102,7 +104,12 @@ def subtitles():
     if whisper and (urlsplit(whisper).scheme != "tcp" or not urlsplit(whisper).port):
         raise ValueError("WHISPER_URL must look like tcp://host:10300")
     key = path("BAZARR_KEY_FILE", "/keys/bazarr")
-    return Subtitles(library, mode == "fix", url, key, whisper)
+    since = os.getenv("SUBTITLES_SINCE", "").strip()
+    try:
+        moment = datetime.fromisoformat(since).timestamp() if since else 0
+    except ValueError:
+        raise ValueError("SUBTITLES_SINCE must be a date like 2026-12-31") from None
+    return Subtitles(library, mode == "fix", url, key, whisper, moment)
 
 
 def settings(prefs=None, *, allow_empty=False):

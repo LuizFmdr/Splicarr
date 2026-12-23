@@ -8,6 +8,7 @@ import socketserver
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -18,6 +19,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from splicarr import subtitles, transcript
 from splicarr.__main__ import main
+from splicarr.config import Subtitles
+from splicarr.config import subtitles as subtitle_settings
 from splicarr.subtitles import Bazarr, Checker, cues, measure, pairs, place_cuts, retime, texts
 
 
@@ -38,6 +41,114 @@ WRONG = answer(400000, verdict="nothing", sigma=3)
 
 def kept_copy(state, sub):
     return (state / "replaced" / sub.relative_to(sub.anchor)).read_text()
+
+
+class FakeBazarr:
+    """The parts of Bazarr that Splicarr talks to, for one episode or one movie.
+
+    Like the real one, a blacklist request deletes the file first. Its own search takes only
+    what is in automatic. The list of a manual search also has the current file until that is
+    blacklisted.
+    """
+
+    def __init__(self, test, video, sub, movie=False, title="The Title"):
+        self.video, self.sub, self.movie, self.title = video, sub, movie, title
+        self.jobs, self.offers, self.automatic, self.posts = [], [], [], []
+        self.status, self.broken = "Good", {}
+        self.ids = {"radarrid": "3"} if movie else {"seriesid": "2", "episodeid": "7"}
+        self.history = [self.event(1, "d0")]
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                url = urlsplit(self.path)
+                self.answer(url.path.removeprefix("/api/"), parse_qs(url.query), fake.get)
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                form = {key: value for key, (value,) in parse_qs(body).items()}
+                self.answer(urlsplit(self.path).path.removeprefix("/api/"), form, fake.post)
+
+            def answer(self, endpoint, values, reply):
+                code, body = fake.broken.get(endpoint) or (200, None)
+                if self.headers["X-API-KEY"] != "key":
+                    code = 401
+                if code == 200 and body is None:
+                    body = json.dumps(reply(endpoint, values)).encode()
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(body or b"")
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        test.addCleanup(server.server_close)
+        test.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.client = Bazarr(f"http://127.0.0.1:{server.server_port}", "key")
+
+    def event(self, action, subs_id=None):
+        return {
+            "action": action,
+            "subtitles_path": str(self.sub),
+            "subs_id": subs_id,
+            "provider": subs_id and "example",
+            "language": {"code2": "en", "hi": False},
+            "blacklisted": False,
+        }
+
+    def offer(self, name, release="Show S01", **more):
+        self.offers.append(
+            {
+                "provider": "example",
+                "subtitle": name,
+                "language": "en",
+                "forced": "False",
+                "hearing_impaired": "False",
+                "original_format": "False",
+                "release_info": [release],
+                **more,
+            }
+        )
+
+    def arrive(self, action, name):
+        self.sub.write_text(name)
+        self.history.insert(0, self.event(action, name))
+
+    def get(self, endpoint, values):
+        kind = "movies" if self.movie else "episodes"
+        rejected = {entry["subs_id"] for entry in self.history if entry["blacklisted"]}
+        found = {
+            "system/jobs": self.jobs,
+            "providers": [{"name": "example", "status": self.status}],
+            "series": [{"path": None}, {"path": str(self.video.parent), "sonarrSeriesId": 2}],
+            "episodes": [{"path": str(self.video), "sonarrEpisodeId": 7, "title": self.title}],
+            "movies": [{"path": str(self.video), "radarrId": 3}],
+            kind + "/history": self.history,
+            f"providers/{kind}": [o for o in self.offers if o["subtitle"] not in rejected],
+        }
+        if self.movie:
+            found["series"] = []
+        if "/" in endpoint and endpoint != "system/jobs":
+            assert all(values[key] == [number] for key, number in self.ids.items())
+        return {"data": found[endpoint]}
+
+    def post(self, endpoint, form):
+        assert self.ids.items() <= form.items()
+        self.posts.append((endpoint, form))
+        if endpoint.endswith("/blacklist"):
+            assert form["subtitles_path"] == str(self.sub)
+            for entry in self.history:
+                entry["blacklisted"] |= entry["subs_id"] == form["subs_id"]
+            self.sub.unlink()
+            self.history.insert(0, self.event(0))
+            if self.automatic:
+                self.arrive(1, self.automatic.pop(0))
+        else:
+            if form["hi"] == "True":
+                self.sub = self.sub.with_suffix(".hi.srt")
+            self.arrive(2, form["subtitle"])
 
 
 class CutTests(unittest.TestCase):
@@ -218,38 +329,306 @@ class CheckerTests(unittest.TestCase):
         work.folder(self.season)
         self.assertEqual(self.rows(work)["E1"], "unmatched")
 
-    def test_bazarr_is_asked_a_limited_number_of_times(self):
-        sub = self.add("E1", "b0")
+    def bazarr(self, text="d0", **options):
+        """E1 has a subtitle from Bazarr. Texts that start with d belong to E2."""
+        sub = self.add("E1", text)
         (self.season / "E2.mkv").touch()
-        self.fits = {("E2", f"b{n}"): answer(0) for n in range(9)}
+        self.fits = {("E2", f"d{n}"): answer(0) for n in range(9)} | {("E1", "good"): answer(0)}
+        fake = FakeBazarr(self, self.season / "E1.mkv", sub, **options)
+        return fake, sub, Checker(self.state, fix=True, bazarr=fake.client)
 
-        class Fake:
-            asked = 0
-            paused = True
-
-            def source(self, video, path):
-                return {"provider": "example", "subtitles_path": path}
-
-            def ready(self, provider):
-                return not Fake.paused
-
-            def reject(self, download):
-                Fake.asked += 1
-                download["subtitles_path"].write_text(f"b{Fake.asked}")
-
-        work = Checker(self.state, fix=True, bazarr=Fake())
-        work.folder(self.season)
-        self.assertEqual(self.rows(work), {"E1": "waiting"})
-        self.assertEqual((sub.read_text(), Fake.asked), ("b0", 0))
-        self.assertFalse(work.pending(self.season / "E1.mkv", sub))
+    def later(self, work):
+        """Let every waiting time pass."""
         work.db.execute("UPDATE subtitles SET checked = 0")
-        Fake.paused = False
+        work.put_back()
+
+    def test_nothing_happens_while_bazarr_works_on_a_file(self):
+        fake, sub, work = self.bazarr("late")
+        self.fits[("E1", "late")] = answer(900)
+        for job in (
+            {"status": "pending", "job_name": f"Syncing {sub}"},
+            {"status": "running", "job_name": f"Syncing {sub}"},
+            {"status": "running", "job_name": "Downloading", "progress_message": f"Syncing {sub}"},
+        ):
+            fake.jobs = [job]
+            work.folder(self.season)
+            self.assertEqual((self.calls, self.rows(work)), (0, {}))
+        # Finished, failed or never started. There may be no sync in the history at all.
+        fake.jobs = [
+            {"status": "failed", "job_name": f"Sync failed {sub}"},
+            {"status": "running", "job_name": "Syncing /elsewhere/E1.en.srt"},
+        ]
+        work.folder(self.season)
+        self.assertEqual((self.rows(work), sub.read_text()), ({"E1": "fixed"}, "synced late"))
+        self.assertEqual(fake.posts, [])
+
+    def test_a_good_file_from_bazarr_is_not_touched(self):
+        fake, sub, work = self.bazarr("good")
+        before = sub.stat()
+        work.folder(self.season)
+        self.assertEqual((self.rows(work), sub.stat()), ({"E1": "ok"}, before))
+        self.assertEqual(fake.posts, [])
+        self.assertFalse((self.state / "replaced").exists())
+
+    def test_a_file_that_bazarr_takes_during_the_check_is_not_written(self):
+        fake, sub, work = self.bazarr("late")
+        self.fits |= {("E1", "late"): answer(900), ("E1", "newer"): answer(0)}
+        real = self.measure
+
+        def queue_sync():
+            fake.jobs = [{"status": "pending", "job_name": f"Syncing {sub}"}]
+
+        for change, text in ((queue_sync, "late"), (lambda: sub.write_text("newer"), "newer")):
+
+            def during(*args, change=change, **options):
+                change()
+                return real(*args, **options)
+
+            with patch.object(subtitles, "measure", during):
+                work.folder(self.season)
+            self.assertEqual((sub.read_text(), self.rows(work)), (text, {}))
+            fake.jobs = []
+        work.folder(self.season)
+        self.assertEqual(self.rows(work), {"E1": "ok"})
+
+    def test_a_file_replaced_during_a_good_check_is_checked_again(self):
+        _, sub, work = self.bazarr("good")
+        real = self.measure
+
+        def during(*args, **options):
+            sub.write_text("another")
+            return real(*args, **options)
+
+        with patch.object(subtitles, "measure", during):
+            work.folder(self.season)
+        self.assertTrue(work.pending(self.season / "E1.mkv", sub))
+
+    def test_bazarr_is_asked_a_limited_number_of_times(self):
+        fake, sub, work = self.bazarr()
+        fake.automatic = ["d1", "d2", "d3", "good"]
+        for name in ("d0", *fake.automatic):
+            fake.offer(name)
+        fake.status = "DownloadLimitExceeded"
+        work.folder(self.season)
+        self.assertEqual((self.rows(work), fake.posts), ({"E1": "waiting"}, []))
+        self.assertFalse(work.pending(self.season / "E1.mkv", sub))
+        self.later(work)
+        fake.status = "Good"
         for _ in range(6):
             work.folder(self.season)
-            os.utime(sub, (Fake.asked + 1, Fake.asked + 1))
-        self.assertEqual(Fake.asked, subtitles.DOWNLOADS)
-        self.assertEqual(self.rows(work), {"E1": "held"})
-        self.assertEqual(work.backup(sub).read_text(), "b0")
+        self.assertEqual(
+            [(endpoint, form["subs_id"]) for endpoint, form in fake.posts],
+            [("episodes/blacklist", f"d{n}") for n in range(subtitles.DOWNLOADS)],
+        )
+        self.assertEqual((self.rows(work), sub.read_text()), ({"E1": "held"}, "d3"))
+        self.assertEqual(work.backup(sub).read_text(), "d0")
+
+    def test_the_only_subtitle_is_never_deleted(self):
+        fake, sub, work = self.bazarr()
+        fake.offer("d0")
+        fake.offer("d1", forced="True")
+        fake.offer("d2", language="pt-BR")
+        work.folder(self.season)
+        self.assertEqual((self.rows(work), fake.posts), ({"E1": "waiting"}, []))
+        self.assertEqual(sub.read_text(), "d0")
+        fake.offer("good")
+        fake.automatic = ["good"]
+        self.later(work)
+        work.folder(self.season)
+        work.folder(self.season)
+        self.assertEqual((self.rows(work), sub.read_text()), ({"E1": "ok"}, "good"))
+
+    def test_the_original_returns_and_the_title_decides_when_nothing_arrives(self):
+        for movie in (False, True):
+            with self.subTest(movie=movie):
+                fake, sub, work = self.bazarr(movie=movie)
+                work.db.execute("DELETE FROM subtitles")
+                shutil.rmtree(self.state / "replaced", ignore_errors=True)
+                fake.offer("d0")
+                if not movie:
+                    fake.offer("d1", "Show S01E01 Another One")
+                fake.offer("good", "Show.S01E02.The_Title.720p")
+                work.folder(self.season)
+                self.assertEqual((sub.exists(), self.rows(work)), (False, {"E1": "requested"}))
+                work.put_back()
+                self.assertFalse(sub.exists())
+                # A restart in between loses nothing.
+                work = Checker(self.state, fix=True, bazarr=fake.client)
+                self.later(work)
+                self.assertEqual((sub.read_text(), self.rows(work)), ("d0", {"E1": "requested"}))
+                work.folder(self.season)
+                self.assertEqual(len(fake.posts), 1)
+                self.later(work)
+                work.folder(self.season)
+                endpoint, form = fake.posts[1]
+                self.assertEqual(endpoint, "providers/" + ("movies" if movie else "episodes"))
+                self.assertEqual((form["subtitle"], form["hi"]), ("good", "False"))
+                work.folder(self.season)
+                self.assertEqual((self.rows(work), sub.read_text()), ({"E1": "ok"}, "good"))
+
+    def returned(self):
+        """A wrong file that was put back, after which only a file for the deaf is on offer."""
+        fake, sub, work = self.bazarr()
+        fake.offer("d0")
+        fake.offer("good", hearing_impaired="True")
+        work.folder(self.season)
+        self.assertFalse(sub.exists())
+        self.later(work)
+        return fake, sub, work
+
+    def test_a_wrong_file_goes_when_its_replacement_has_another_name(self):
+        fake, sub, work = self.returned()
+        work.put_back()
+        self.assertEqual(sub.read_text(), "d0")
+        self.later(work)
+        work.folder(self.season)
+        self.assertEqual(sub.read_text(), "d0")
+        # The request is older than the file that it brought.
+        work.db.execute("UPDATE subtitles SET checked = checked - 1")
+        work.put_back()
+        new = sub.with_suffix(".hi.srt")
+        self.assertEqual((sub.exists(), new.read_text(), work.row(sub)), (False, "good", None))
+        kept = [file.read_text() for file in work.backup(sub).parent.iterdir()]
+        self.assertEqual(kept, ["d0"])
+        work.folder(self.season)
+        self.assertEqual((work.row(new)[1], len(fake.posts)), ("ok", 2))
+        # Undo of a later repair must not bring the wrong episode back.
+        self.fits |= {("E1", "late"): answer(900)}
+        sub.write_text("late")
+        work.folder(self.season)
+        self.assertEqual((sub.read_text(), work.original(sub)), ("synced late", b"late"))
+
+    def test_only_the_file_that_was_put_back_is_removed(self):
+        def older(sub, work):
+            os.utime(sub.with_suffix(".hi.srt"), (1000, 1000))
+
+        def edited(sub, work):
+            sub.write_text("mine")
+
+        def same_text_by_hand(sub, work):
+            os.utime(sub, (1000, 1000))
+
+        def never_deleted(sub, work):
+            work.db.execute("UPDATE subtitles SET detail = 'belongs to E2'")
+
+        def other_language(sub, work):
+            sub.with_suffix(".hi.srt").rename(sub.with_name("E1.pt.srt"))
+
+        for change in (older, edited, same_text_by_hand, never_deleted, other_language):
+            with self.subTest(change.__name__):
+                for file in self.season.iterdir():
+                    file.unlink()
+                shutil.rmtree(self.state / "replaced", ignore_errors=True)
+                _, sub, work = self.returned()
+                work.db.execute("UPDATE subtitles SET checked = 0")
+                work.folder(self.season)
+                work.db.execute("UPDATE subtitles SET checked = checked - 1")
+                change(sub, work)
+                work.put_back()
+                self.assertTrue(sub.exists())
+                self.assertIsNotNone(work.row(sub))
+                work.db.execute("DELETE FROM subtitles")
+                work.db.commit()
+
+    def test_the_best_candidate_comes_first(self):
+        fake, sub, work = self.bazarr(title="Benson's Pig")
+        source = work.bazarr.source(fake.video, sub)
+        fake.offer("deaf", score=86, hearing_impaired="True")
+        fake.offer("plain", score=86)
+        fake.offer("low", score=70)
+        names = [row["subtitle"] for row in work.bazarr.candidates(source, "en")]
+        self.assertEqual(names, ["plain", "deaf", "low"])
+        fake.offer("titled", "Show.S01E02.Bensons.Pig.720p", score=60)
+        fake.offer("curly", "Show S01E02 Benson’s Pig", score=50)
+        names = [row["subtitle"] for row in work.bazarr.candidates(source, "en")]
+        self.assertEqual(names, ["titled", "curly", "plain", "deaf", "low"])
+
+    def test_nothing_is_put_back_next_to_a_replacement_with_another_name(self):
+        fake, sub, work = self.bazarr()
+        fake.offer("d0")
+        fake.offer("d1")
+        work.folder(self.season)
+        self.add("E1", "good", "en.hi")
+        self.later(work)
+        self.assertEqual((sub.exists(), self.rows(work)), (False, {}))
+
+    def test_a_refused_request_leaves_the_file(self):
+        fake, sub, work = self.bazarr()
+        fake.offer("d0")
+        fake.offer("d1")
+        for endpoint, broken in (
+            ("providers/episodes", (500, b'"All providers are throttled"')),
+            ("episodes/blacklist", (500, b'"Subtitles file not found"')),
+            ("episodes/history", (200, b"<html>")),
+            ("series", (200, b'{"data": ["text"]}')),
+            ("episodes", (200, b'{"data": [{"path": %s}]}' % json.dumps(str(fake.video)).encode())),
+        ):
+            with self.subTest(endpoint):
+                fake.broken = {endpoint: broken}
+                work.folder(self.season)
+                self.assertEqual((self.rows(work), sub.read_text()), ({"E1": "waiting"}, "d0"))
+                self.assertEqual((work.row(sub)[3], fake.posts), (0, []))
+                self.later(work)
+
+    def test_files_that_did_not_come_from_bazarr_are_held(self):
+        for action in (4, 6):
+            fake, sub, work = self.bazarr()
+            work.db.execute("DELETE FROM subtitles")
+            fake.history.insert(0, fake.event(action))
+            work.folder(self.season)
+            self.assertEqual((self.rows(work), fake.posts), ({"E1": "held"}, []))
+
+    def test_an_upgrade_of_a_repaired_file_is_a_new_original(self):
+        _, sub, work = self.bazarr("first")
+        self.fits |= {("E1", "first"): answer(900), ("E1", "upgrade"): answer(700)}
+        work.folder(self.season)
+        sub.write_text("upgrade")
+        work.folder(self.season)
+        self.assertEqual((self.rows(work), sub.read_text()), ({"E1": "fixed"}, "synced upgrade"))
+        self.assertEqual(work.original(sub), b"upgrade")
+        kept = {file.read_text() for file in work.backup(sub).parent.iterdir()}
+        self.assertEqual(kept, {"first", "upgrade"})
+        cfg = Subtitles((self.root / "library",), True, "", Path("/keys/bazarr"), "")
+        (found,) = subtitles.results(cfg, self.state)["files"]
+        subtitles.undo(cfg, self.state, found["path"], found["revision"])
+        self.assertEqual((sub.read_text(), self.rows(work)), ("upgrade", {"E1": "restored"}))
+
+    def test_only_new_files_are_checked_when_asked_to(self):
+        old, new = self.add("E1", "a"), self.add("E2", "b")
+        self.fits = {("E1", "a"): answer(0), ("E2", "b"): answer(0)}
+        for file in (old, old.with_name("E1.mkv")):
+            os.utime(file, (1000, 1000))
+        work = Checker(self.state, fix=True, since=2000)
+        work.folder(self.season)
+        self.assertEqual(self.rows(work), {"E2": "ok"})
+        os.utime(old, (3000, 3000))
+        work.folder(self.season)
+        self.assertEqual(self.rows(work), {"E1": "ok", "E2": "ok"})
+
+    def test_a_round_waits_until_bazarr_answers(self):
+        fake, sub, _ = self.bazarr()
+        for file in self.season.iterdir():
+            os.utime(file, (1000, 1000))
+        (self.root / "key").write_text("key\n")
+        cfg = Subtitles((self.root / "library",), True, fake.client.url[:-5], self.root / "key", "")
+        rounds = []
+
+        def sleep(_):
+            rounds.append(self.calls)
+            fake.broken = {"system/jobs": (404, b"")}  # an old version has no job list
+            if len(rounds) == 2:
+                raise KeyboardInterrupt
+
+        fake.broken = {"providers": (503, b"")}
+        with (
+            patch.object(subtitles.time, "sleep", sleep),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            subtitles.watch(cfg, self.state)
+        self.assertEqual(rounds[0], 0)
+        self.assertGreater(rounds[1], 0)
+        self.assertEqual(sub.read_text(), "d0")
+        self.assertIn("subtitle scan failed BazarrUnavailable", self.output.getvalue())
 
     def test_pairs(self):
         for name in (
@@ -426,62 +805,6 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(got[2], ("audio-chunk", bytes(32000)))
 
 
-class BazarrTests(unittest.TestCase):
-    def test_a_download_is_found_and_blacklisted(self):
-        posts = []
-        video, sub = "/tv/Show/S01/E1.mkv", "/tv/Show/S01/E1.en.srt"
-        data = {
-            "/api/providers": [
-                {"name": "example", "status": "Good"},
-                {"name": "other", "status": "DownloadLimitExceeded"},
-            ],
-            "/api/series": [
-                {"path": "/tv/Other", "sonarrSeriesId": 1},
-                {"path": "/tv/Show", "sonarrSeriesId": 2},
-            ],
-            "/api/episodes": [{"path": video, "sonarrEpisodeId": 7}],
-            "/api/episodes/history": [
-                {"subtitles_path": sub, "subs_id": None},
-                {
-                    "subtitles_path": sub,
-                    "subs_id": "99",
-                    "provider": "example",
-                    "language": {"code2": "en"},
-                },
-            ],
-        }
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.reply(json.dumps({"data": data[urlsplit(self.path).path]}).encode())
-
-            def do_POST(self):
-                body = self.rfile.read(int(self.headers["Content-Length"])).decode()
-                posts.append((self.path.rstrip("?"), self.headers["X-API-KEY"], parse_qs(body)))
-                self.reply(b'""')
-
-            def reply(self, body):
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args):
-                pass
-
-        server = HTTPServer(("127.0.0.1", 0), Handler)
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        client = Bazarr(f"http://127.0.0.1:{server.server_port}", "key")
-        self.assertIsNone(client.source(Path(video), Path("/tv/Show/S01/E1.pt.srt")))
-        self.assertTrue(client.ready("example"))
-        self.assertFalse(client.ready("other"))
-        client.reject(client.source(Path(video), Path(sub)))
-        ((path, key, body),) = posts
-        self.assertEqual((path, key), ("/api/episodes/blacklist", "key"))
-        self.assertEqual((body["subs_id"], body["episodeid"]), (["99"], ["7"]))
-
-
 class CommandTests(unittest.TestCase):
     def test_settings_and_folder_limits(self):
         with tempfile.TemporaryDirectory() as name:
@@ -496,6 +819,17 @@ class CommandTests(unittest.TestCase):
                     self.assertRaises(ValueError),
                 ):
                     main()
+            env["SUBTITLES"] = "check"
+            with patch.dict(os.environ, {**env, "SUBTITLES_SINCE": "2026-12-31"}):
+                since = subtitle_settings().since
+            self.assertEqual(time.strftime("%F %T", time.localtime(since)), "2026-12-31 00:00:00")
+            with patch.dict(os.environ, env):
+                self.assertEqual(subtitle_settings().since, 0)
+            with (
+                patch.dict(os.environ, {**env, "SUBTITLES_SINCE": "yesterday"}),
+                self.assertRaisesRegex(ValueError, "SUBTITLES_SINCE"),
+            ):
+                subtitle_settings()
 
 
 @unittest.skipUnless(shutil.which("lapse") and shutil.which("ffmpeg"), "needs LAPSE")
