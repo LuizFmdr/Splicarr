@@ -368,43 +368,6 @@ class ReplacementTests(RawImportCase):
         self.held("since this decision")
         self.assertTrue(self.raw.is_file())
 
-    def image(self, *titles):
-        """Radarr also imports an ISO image as it is. This one is a DVD in a release folder."""
-        dvd = self.cfg.state.parent / "VIDEO_TS"
-        make_dvd(dvd, *titles)
-        self.clip = self.bd.parent / "FEATURE.ISO"
-        make_iso(self.clip, dvd)
-        shutil.rmtree(self.bd)
-        self.pl = self.clip
-        self.raw = self.folder / "Feature (2001) DVD.iso"
-        self.poll()
-        event = self.import_raw()
-        event["data"]["droppedPath"] = "/incoming/Feature/FEATURE.ISO"
-        self.poll()
-
-    def test_approval_replaces_a_raw_image(self):
-        self.image([(0, 6000)], [(1, 600)])
-        job = self.shown()
-        self.assertEqual((job["status"], job["label"]), ("planned", "FEATURE.ISO"))
-        self.assertEqual(job["replaces"], str(self.raw))
-        self.assertEqual(self.raw.stat().st_size, self.clip.stat().st_size)
-        self.act("approve")
-        self.replaced()
-        title = self.clip / "VIDEO_TS" / "title-01"
-        self.assertEqual(self.convert.call_args.args[0], title)
-        self.assertEqual(self.posts[0]["files"][0]["downloadId"], "sample")
-
-    def test_raw_image_that_needs_a_choice_or_has_changed(self):
-        self.image([(0, 6000)], [(1, 5990)])
-        self.held("2 distinct cuts")
-        self.assertTrue(self.raw.is_file())
-        self.assertEqual(len(self.shown()["choices"]["playlists"]), 2)
-        whole = self.clip.read_bytes()
-        self.clip.unlink()
-        self.clip.write_bytes(whole + bytes(2048))
-        self.act("retry")
-        self.held("no longer holds the stream")
-
     def test_undo_keeps_the_raw_import(self):
         self.missed()
         web.act({**self.shown(), "action": "approve"})
@@ -555,6 +518,43 @@ class ReplacementTests(RawImportCase):
         self.act("approve")
         self.held("lost chapters")
         self.assertTrue(self.raw.is_file())
+
+    def image(self, *titles):
+        """Radarr also imports an ISO image as it is. This one is a DVD in a release folder."""
+        dvd = self.cfg.state.parent / "VIDEO_TS"
+        make_dvd(dvd, *titles)
+        self.clip = self.bd.parent / "FEATURE.ISO"
+        make_iso(self.clip, dvd)
+        shutil.rmtree(self.bd)
+        self.pl = self.clip
+        self.raw = self.folder / "Feature (2001) DVD.iso"
+        self.poll()
+        event = self.import_raw()
+        event["data"]["droppedPath"] = "/incoming/Feature/FEATURE.ISO"
+        self.poll()
+
+    def test_approval_replaces_a_raw_image(self):
+        self.image([(0, 6000)], [(1, 600)])
+        job = self.shown()
+        self.assertEqual((job["status"], job["label"]), ("planned", "FEATURE.ISO"))
+        self.assertEqual(job["replaces"], str(self.raw))
+        self.assertEqual(self.raw.stat().st_size, self.clip.stat().st_size)
+        self.act("approve")
+        self.replaced()
+        title = self.clip / "VIDEO_TS" / "title-01"
+        self.assertEqual(self.convert.call_args.args[0], title)
+        self.assertEqual(self.posts[0]["files"][0]["downloadId"], "sample")
+
+    def test_raw_image_that_needs_a_choice_or_has_changed(self):
+        self.image([(0, 6000)], [(1, 5990)])
+        self.held("2 distinct cuts")
+        self.assertTrue(self.raw.is_file())
+        self.assertEqual(len(self.shown()["choices"]["playlists"]), 2)
+        whole = self.clip.read_bytes()
+        self.clip.unlink()
+        self.clip.write_bytes(whole + bytes(2048))
+        self.act("retry")
+        self.held("no longer holds the stream")
 
 
 class ChangeTests(RawImportCase):
