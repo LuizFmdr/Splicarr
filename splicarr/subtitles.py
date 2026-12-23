@@ -14,6 +14,8 @@ import time
 import urllib.parse
 import urllib.request
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from http.client import HTTPException
 from itertools import pairwise
 from pathlib import Path
 
@@ -28,12 +30,14 @@ SETTLED = 300  # ms. A repaired file may measure this far off before it is held.
 # pairings in one season none reached 3.9, but one in thirteen landed within the 3 seconds.
 PLAUSIBLE_MS, PLAUSIBLE_SIGMA = 3000, 4.5
 DOWNLOADS = 3  # replacements requested from Bazarr per subtitle
-RETRY = 3600  # seconds before asking again when a provider is paused
+RETRY = 6 * 3600  # seconds before asking again when Bazarr has nothing to offer
+ARRIVAL = 3600  # seconds a replacement may take before the original is put back
 SURE = 0.8  # share of lines that must land within half a second to trust a transcript
 # Share of heard phrases that a subtitle holds, in any order, to be the text of a video. In a
 # show of short cartoons the right file had 0.5 to 0.9 and every other one less than 0.2.
 KNOWN = 0.35
 RESCAN = 600  # seconds between looks for new files
+PUT_BACK = ", original put back"  # in the detail of a file for as long as it is that copy
 STAMP = re.compile(rb"(\d{1,3}):(\d\d):(\d\d)[,.](\d{3})")
 
 
@@ -356,6 +360,10 @@ def language(video, sub):
     return sub.name[len(video.stem) :].split(".")[1:2]
 
 
+def named_after(videos, sub):
+    return next((v for v in videos if sub.name.startswith(v.stem + ".")), None)
+
+
 def pairs(folder):
     """Every video in a folder, and every external subtitle with the video it is named after."""
     files = sorted(f for f in folder.iterdir() if f.is_file() and not f.name.startswith("."))
@@ -363,10 +371,30 @@ def pairs(folder):
     found = {}
     for sub in files:
         if sub.suffix.lower() in SUBTITLES and ".forced." not in sub.name.lower():
-            video = next((v for v in videos if sub.name.startswith(v.stem + ".")), None)
-            if video:
+            if video := named_after(videos, sub):
                 found[sub] = video
     return videos, found
+
+
+class BazarrUnavailable(OSError):
+    """Bazarr is down, refused the request or sent something unexpected."""
+
+    def __init__(self, text, code=None):
+        super().__init__(text)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class Download:
+    kind: str  # "episodes" or "movies", as in the addresses of the API
+    ids: dict
+    provider: str
+    subs_id: str
+    language: str
+    path: str
+    blacklisted: bool
+    title: str  # of the episode, empty for a movie
+    hi: bool  # for the hearing impaired
 
 
 class Bazarr:
@@ -375,52 +403,146 @@ class Bazarr:
         self.key = key
         self.http = urllib.request.build_opener(NoRedirect)
 
-    def api(self, endpoint, body=None, **params):
+    def api(self, endpoint, body=None, timeout=60, **params):
         request = urllib.request.Request(
             self.url + endpoint + "?" + urllib.parse.urlencode(params),
             headers={"X-API-KEY": self.key},
             data=None if body is None else urllib.parse.urlencode(body).encode(),
         )
-        # Blacklisting answers only after Bazarr has searched for the next subtitle.
-        with self.http.open(request, timeout=600) as response:
-            return json.loads(response.read() or b"null")
+        try:
+            with self.http.open(request, timeout=timeout) as response:
+                return json.loads(response.read() or b"null")
+        except (OSError, HTTPException, ValueError) as error:
+            code = getattr(error, "code", None)
+            text = f"Bazarr {endpoint} failed: {code or type(error).__name__}"
+            raise BazarrUnavailable(text, code) from None
+
+    def rows(self, endpoint, timeout=60, **params):
+        reply = self.api(endpoint, timeout=timeout, **params)
+        rows = reply.get("data") if isinstance(reply, dict) else None
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise BazarrUnavailable(f"Bazarr {endpoint} sent an unexpected answer")
+        return rows
+
+    def working_on(self, sub):
+        """Whether Bazarr has a job queued or running that names this file.
+
+        A sync names its file from the moment it is queued. The history is no help here. It gets
+        no entry when a sync is off, skipped or failed.
+        """
+        try:
+            jobs = self.rows("system/jobs")
+        except BazarrUnavailable as error:
+            if error.code == 404:  # Bazarr 1.5.2 and older have no job list.
+                return False
+            raise
+        return any(
+            job.get("status") in ("pending", "running")
+            # Bazarr 1.5.4 has the file in the progress message.
+            and str(sub) in f"{job.get('job_name')} {job.get('progress_message')}"
+            for job in jobs
+        )
 
     def source(self, video, sub):
         """The download behind this file, if Bazarr has a record of it."""
-        for series in self.api("series")["data"]:
-            if not video.is_relative_to(series["path"]):
+        for series in self.rows("series"):
+            if not video.is_relative_to(str(series.get("path") or "-")):
                 continue
-            number = series["sonarrSeriesId"]
-            for episode in self.api("episodes", **{"seriesid[]": number})["data"]:
-                if episode["path"] != str(video):
-                    continue
-                history = self.api("episodes/history", episodeid=episode["sonarrEpisodeId"])
-                for entry in history["data"]:
-                    if entry["subtitles_path"] == str(sub) and entry["subs_id"]:
-                        return {
-                            "seriesid": number,
-                            "episodeid": episode["sonarrEpisodeId"],
-                            "provider": entry["provider"],
-                            "subs_id": entry["subs_id"],
-                            "language": entry["language"]["code2"],
-                            "subtitles_path": str(sub),
-                        }
+            number = series.get("sonarrSeriesId")
+            for episode in self.rows("episodes", **{"seriesid[]": number}):
+                if episode.get("path") == str(video):
+                    ids = {"seriesid": number, "episodeid": episode.get("sonarrEpisodeId")}
+                    title = str(episode.get("title") or "")
+                    return self.last_download("episodes", ids, sub, title)
+        for movie in self.rows("movies"):
+            if movie.get("path") == str(video):
+                return self.last_download("movies", {"radarrid": movie.get("radarrId")}, sub)
+        return None
+
+    def last_download(self, kind, ids, sub, title=""):
+        if not all(isinstance(number, int) for number in ids.values()):
+            raise BazarrUnavailable(f"Bazarr {kind} sent an unexpected answer")
+        for entry in self.rows(kind + "/history", **ids):  # newest first
+            if entry.get("subtitles_path") != str(sub):
+                continue
+            if entry.get("action") in (4, 6):  # uploaded by hand or translated
+                return None
+            if entry.get("subs_id") and entry.get("provider"):
+                spoken = entry.get("language")
+                return Download(
+                    kind,
+                    ids,
+                    str(entry["provider"]),
+                    str(entry["subs_id"]),
+                    str(spoken.get("code2")) if isinstance(spoken, dict) else "",
+                    str(sub),
+                    entry.get("blacklisted") is True,
+                    title,
+                    isinstance(spoken, dict) and spoken.get("hi") is True,
+                )
         return None
 
     def ready(self, provider):
         """False while a provider is paused, for example by its daily download limit."""
-        states = {entry["name"]: entry["status"] for entry in self.api("providers")["data"]}
+        states = {entry.get("name"): entry.get("status") for entry in self.rows("providers")}
         return states.get(provider, "Good") == "Good"
+
+    def candidates(self, download, tag):
+        """Search without downloading. The first one is the best guess for this episode."""
+
+        def plain(text):
+            text = re.sub("['’]", "", str(text).lower()).replace("_", " ")
+            return " " + " ".join(re.findall(r"\w+", text)) + " "
+
+        def rank(row):
+            score = row.get("score")
+            return (
+                # A provider can number a season differently. Then only the title is right.
+                title.strip() != "" and title not in plain(row.get("release_info")),
+                -score if isinstance(score, int) else 0,
+                (row.get("hearing_impaired") == "True") != download.hi,
+            )
+
+        found = self.rows("providers/" + download.kind, timeout=600, **download.ids)
+        anything = "." + tag in SUBTITLES  # the file name has no language
+        title = plain(download.title)
+        fits = [
+            row
+            for row in found
+            if row.get("forced") != "True"
+            # Compare "pt" for "pt-BR". Bazarr writes regions in more than one way.
+            and (anything or str(row.get("language")).lower()[:2] == tag[:2])
+        ]
+        return sorted(fits, key=rank)
+
+    def fetch(self, download, candidate):
+        """Download one candidate over the current file, whatever Bazarr's minimum score is."""
+        fields = ("forced", "original_format", "provider", "subtitle")
+        body = {**download.ids, "hi": candidate.get("hearing_impaired")}
+        self.api(
+            "providers/" + download.kind,
+            {**body, **{name: candidate.get(name) for name in fields}},
+            timeout=600,
+        )
 
     def reject(self, download):
         """Blacklist a download. Bazarr deletes the file first and then looks for the next best."""
-        self.api("episodes/blacklist", download)
+        body = {
+            **download.ids,
+            "provider": download.provider,
+            "subs_id": download.subs_id,
+            "language": download.language,
+            "subtitles_path": download.path,
+        }
+        # Older versions answer only after the search.
+        self.api(download.kind + "/blacklist", body, timeout=600)
 
 
 class Checker:
-    def __init__(self, state, fix, bazarr=None, whisper="", grace=0):
+    def __init__(self, state, fix, bazarr=None, whisper="", grace=0, since=0):
         self.state, self.fix, self.bazarr, self.grace = state, fix, bazarr, grace
-        self.whisper = whisper
+        self.whisper, self.since = whisper, since
+        self.seen = {}  # the stamps of the files as they were read
         self.db = sqlite3.connect(state / "subtitles.db", timeout=60)
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS subtitles (path TEXT PRIMARY KEY, stamp TEXT,"
@@ -430,23 +552,40 @@ class Checker:
     def stamp(self, video, sub):
         return "|".join(f"{f.stat().st_size}:{f.stat().st_mtime_ns}" for f in (video, sub))
 
-    def pending(self, video, sub):
-        if time.time() - max(video.stat().st_mtime, sub.stat().st_mtime) < self.grace:
+    def row(self, sub):
+        query = "SELECT stamp, status, checked, downloads, detail FROM subtitles WHERE path = ?"
+        return self.db.execute(query, (str(sub),)).fetchone()
+
+    def settled(self, video, sub):
+        """Whether the file is still the one that was read and Bazarr is not about to write it."""
+        if not sub.exists() or self.stamp(video, sub) != self.seen[sub]:
+            print("subtitle changed during the check", json.dumps(sub.name), flush=True)
             return False
-        row = self.db.execute(
-            "SELECT stamp, status, checked FROM subtitles WHERE path = ?", (str(sub),)
-        ).fetchone()
-        if not row or row[0] != self.stamp(video, sub):
+        if self.bazarr and self.bazarr.working_on(sub):
+            print("subtitle left to Bazarr for now", json.dumps(sub.name), flush=True)
+            return False
+        return True
+
+    def pending(self, video, sub):
+        changed = max(video.stat().st_mtime, sub.stat().st_mtime)
+        if time.time() - changed < self.grace:
+            return False
+        row = self.row(sub)
+        if not row:
+            return changed >= self.since
+        if row[0] != self.stamp(video, sub):
             return True
-        if row[1] == "waiting":
-            return self.fix and time.time() - row[2] > RETRY
+        # A requested file that is still the same was put back, or no replacement came.
+        if row[1] in ("waiting", "requested"):
+            return self.fix and time.time() - row[2] > (RETRY if row[1] == "waiting" else ARRIVAL)
         # Findings from check mode, or from before Bazarr was connected, are open work now.
         return self.fix and (
             row[1] in ("off", "wrong") or (row[1] == "unmatched" and self.bazarr is not None)
         )
 
     def record(self, video, sub, status, detail="", downloads=0):
-        mark = self.stamp(video, sub) if sub.exists() else ""
+        # A file that Bazarr replaced during the check keeps the old stamp and is checked again.
+        mark = self.seen.get(sub) or self.stamp(video, sub)
         with self.db:
             self.db.execute(
                 "INSERT INTO subtitles VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET"
@@ -469,6 +608,7 @@ class Checker:
             partial.replace(sub)
         finally:
             partial.unlink(missing_ok=True)
+        self.seen.pop(sub, None)
 
     def keep(self, sub):
         backup = self.backup(sub)
@@ -477,9 +617,19 @@ class Checker:
             backup.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(sub, backup)
 
+    def set_aside(self, sub):
+        """Keep an outdated original under another name, where Undo does not find it."""
+        backup = self.backup(sub)
+        backup.replace(backup.with_name(f"{backup.name}.{time.time_ns()}"))
+
     def folder(self, folder):
         videos, found = pairs(folder)
-        waiting = [sub for sub, video in found.items() if self.pending(video, sub)]
+        self.seen = {sub: self.stamp(video, sub) for sub, video in found.items()}
+        waiting = [
+            sub
+            for sub, video in found.items()
+            if self.pending(video, sub) and self.settled(video, sub)
+        ]
         if not waiting:
             return
         # Read everything first. One wrong file can hold the text another episode needs.
@@ -487,10 +637,16 @@ class Checker:
         doubtful = []
         for sub in waiting:
             video = found[sub]
-            backup = self.backup(sub)
-            if backup.exists() and backup.read_bytes() == contents[sub]:
-                self.record(video, sub, "restored", "original put back by hand, left alone")
-                continue
+            backup, row = self.backup(sub), self.row(sub)
+            # With the same stamp it was Splicarr that left or put the original there.
+            if backup.exists() and not (row and row[0] == self.seen[sub]):
+                if backup.read_bytes() == contents[sub]:
+                    self.record(video, sub, "restored", "original put back by hand, left alone")
+                    continue
+                file = self.seen[sub].split("|")[1]
+                if row and row[1] != "requested" and row[0].split("|")[-1] != file:
+                    # An upgrade, for example. Undo must not bring back what it replaced.
+                    self.set_aside(sub)
             try:
                 report, moved = measure(video, sub.name, contents[sub], self.state)
             except (Unreadable, subprocess.TimeoutExpired) as error:
@@ -548,6 +704,8 @@ class Checker:
         if moved is None and status in ("wrong", "unsure"):
             return status
         if moved is not None and self.fix:
+            if not self.settled(video, sub):
+                return "settled"
             self.replace(sub, moved)
             status = "fixed"
         self.record(video, sub, status, detail)
@@ -595,37 +753,131 @@ class Checker:
         if not in_sync(after, SETTLED):
             self.record(video, sub, "held", detail + ", but the result did not check out")
         elif self.fix:
-            self.replace(sub, data)
-            self.record(video, sub, "fixed", detail)
+            if self.settled(video, sub):
+                self.replace(sub, data)
+                self.record(video, sub, "fixed", detail)
         else:
             self.record(video, sub, finding, detail)
 
     def download(self, video, sub, detail):
-        row = self.db.execute(
-            "SELECT downloads FROM subtitles WHERE path = ?", (str(sub),)
-        ).fetchone()
+        row = self.row(sub)
+        if row and row[0] == self.seen[sub] and PUT_BACK in row[4]:
+            detail += PUT_BACK
         if not self.fix:
             self.record(video, sub, "wrong", detail)
         elif not self.bazarr:
             self.record(video, sub, "unmatched", detail)
-        elif row and row[0] >= DOWNLOADS:
+        elif row and row[3] >= DOWNLOADS:
             self.record(video, sub, "held", f"{detail}, {DOWNLOADS} downloads did not fit")
-        elif not (source := self.bazarr.source(video, sub)):
-            self.record(video, sub, "held", f"{detail}, Bazarr has no record of this file")
-        elif not self.bazarr.ready(source["provider"]):
-            # Asking now would delete the file with nothing to replace it.
-            self.record(video, sub, "waiting", f"{detail}, {source['provider']} is paused")
         else:
-            self.keep(sub)
-            self.bazarr.reject(source)
-            self.record(video, sub, "requested", detail, 1)
+            try:
+                self.request(video, sub, detail)
+            except BazarrUnavailable as error:
+                self.record(video, sub, "waiting", f"{detail}, {error}")
+
+    def request(self, video, sub, detail):
+        """Have Bazarr replace a file. Nothing is deleted unless it lists another one."""
+        if not (source := self.bazarr.source(video, sub)):
+            self.record(video, sub, "held", f"{detail}, Bazarr has no record of this file")
+            return
+        if not self.bazarr.ready(source.provider):
+            self.record(video, sub, "waiting", f"{detail}, {source.provider} is paused")
+            return
+        found = self.bazarr.candidates(source, language(video, sub)[0].lower())
+        # The list still has the current file until that is blacklisted.
+        if len(found) <= (not source.blacklisted):
+            self.record(video, sub, "waiting", f"{detail}, Bazarr finds no other subtitle yet")
+            return
+        if not self.settled(video, sub):
+            return
+        self.keep(sub)
+        # Recorded first. After a crash or a lost answer put_back() still knows the file.
+        self.record(video, sub, "requested", detail, 1)
+        try:
+            if source.blacklisted:
+                # Rejected before, and Bazarr's own search brought nothing.
+                self.bazarr.fetch(source, found[0])
+            else:
+                self.bazarr.reject(source)
+        except BazarrUnavailable as error:
+            if sub.exists():
+                self.record(video, sub, "waiting", f"{detail}, {error}", -1)
+
+    def put_back(self):
+        """Return the original of every file that Bazarr deleted and did not replace in time.
+
+        When the replacement comes later under another name, take the original away again.
+        """
+        if not self.fix:
+            return
+        rows = self.db.execute(
+            "SELECT path, stamp, detail, checked FROM subtitles WHERE status = 'requested'"
+        ).fetchall()
+        for name, mark, detail, asked in rows:
+            sub = Path(name)
+            if not sub.parent.is_dir() or not self.backup(sub).exists():
+                continue
+            back = sub.exists()
+            if (PUT_BACK not in detail) if back else (time.time() - asked < ARRIVAL):
+                continue
+            if self.bazarr and self.bazarr.working_on(sub):
+                continue
+            try:
+                with alone(self.state, sub.parent):
+                    if back:
+                        self.remove_returned(sub, mark, asked)
+                    else:
+                        self.return_original(sub, detail)
+            except OSError as error:
+                print("subtitle not put back", json.dumps(sub.name), error, flush=True)
+
+    def close(self, sub):
+        self.set_aside(sub)
+        with self.db:
+            self.db.execute("DELETE FROM subtitles WHERE path = ?", (str(sub),))
+
+    def remove_returned(self, sub, mark, asked):
+        """Remove a wrong file that was put back, once its replacement has another name."""
+        found = pairs(sub.parent)[1]
+        if not (video := found.get(sub)) or self.stamp(video, sub) != mark:
+            return
+        if sub.read_bytes() == self.original(sub) and any(
+            owner == video
+            and other != sub
+            and language(video, other) == language(video, sub)
+            and other.stat().st_mtime > asked
+            for other, owner in found.items()
+        ):
+            sub.unlink()
+            self.close(sub)
+            print("subtitle replaced under another name", json.dumps(sub.name), flush=True)
+
+    def return_original(self, sub, detail):
+        videos, found = pairs(sub.parent)
+        video = named_after(videos, sub)
+        if not video or any(
+            owner == video and language(video, other) == language(video, sub)
+            for other, owner in found.items()
+        ):
+            # The video is gone, or the replacement has another name such as .hi.srt.
+            self.close(sub)
+            return
+        partial = sub.with_name(f".{sub.name}.partial")
+        try:
+            shutil.copy(self.backup(sub), partial)
+            partial.replace(sub)
+        finally:
+            partial.unlink(missing_ok=True)
+        self.seen.pop(sub, None)
+        # Still open. The next try picks a candidate itself.
+        self.record(video, sub, "requested", detail + PUT_BACK)
 
 
-def checker(cfg, state, grace=0):
+def checker(cfg, state, grace=0, since=0):
     bazarr = None
     if cfg.bazarr_url:
         bazarr = Bazarr(cfg.bazarr_url, cfg.bazarr_key_file.read_text().strip())
-    return Checker(state, cfg.fix, bazarr, cfg.whisper_url, grace)
+    return Checker(state, cfg.fix, bazarr, cfg.whisper_url, grace, since)
 
 
 @contextmanager
@@ -672,7 +924,10 @@ def watch(cfg, state):
     while True:
         started = time.monotonic()
         try:
-            work = checker(cfg, state, grace=120)
+            work = checker(cfg, state, grace=120, since=cfg.since)
+            if work.bazarr:
+                work.bazarr.rows("providers")  # no round while Bazarr is down or restarting
+            work.put_back()
             for _ in scan(work, folders(cfg.library)):
                 if time.monotonic() - started > RESCAN:
                     break
