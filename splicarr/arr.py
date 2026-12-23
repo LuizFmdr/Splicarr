@@ -7,7 +7,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from .disc import Review, StaleSelection, choices, movie, parse, require, season_map
+from .disc import Review, StaleSelection, choices, is_dvd, movie, parse, require, season_map
 
 NOT_DISC = re.compile(
     r"(?i)\b(remux|x26[45]|xvid|divx|(bd|br|dvd)-?rip)\b|\.(mkv|mp4|m4v|avi|ts|m2ts|wmv)$"
@@ -86,20 +86,22 @@ class Arr:
     def raw_file(self, target, number):
         """The movie's current file if it is still this raw import and not, say, an upgrade."""
         file = self.existing({"target": target})
-        if file and str(file["id"]) == str(number) and file["path"].lower().endswith(".m2ts"):
+        raw = file and file["path"].lower().endswith((".m2ts", ".iso"))
+        if raw and str(file["id"]) == str(number):
             return {key: file[key] for key in ("id", "path", "size")}
         return None
 
     def raw_import(self, event):
-        """Describe the bare disc stream behind a history event while it is the library file."""
+        """Describe the bare disc stream or image behind an event while it is the library file."""
         data = event.get("data") or {}
         stream = Path(data.get("droppedPath") or "")
+        image = stream.suffix.lower() == ".iso"
         clients = self.endpoint.clients
         if (
             event.get("eventType") != "downloadFolderImported"
             or not event.get("downloadId")
-            or stream.suffix.lower() != ".m2ts"
-            or stream.parts[-3:-1] != ("BDMV", "STREAM")
+            or not image
+            and (stream.suffix.lower() != ".m2ts" or stream.parts[-3:-1] != ("BDMV", "STREAM"))
             or not stream.is_relative_to(self.endpoint.downloads)
             or (clients and data.get("downloadClientName") not in clients)
         ):
@@ -112,7 +114,7 @@ class Arr:
             file = None  # One movie that is gone must not hide the imports after it.
         if not file:
             return None
-        release = stream.parents[2]
+        release = stream if image else stream.parents[2]
         return {
             "clip": stream.stem,
             "file": file,
@@ -153,7 +155,9 @@ class Arr:
                 require(len(discs) == 1, "multiple movie discs")
                 playlist = movie(discs[0], details["runtime"])
                 require(
-                    not raw or raw["clip"] in {clip for clip, _, _ in parse(playlist)},
+                    not raw
+                    or is_dvd(playlist)
+                    or raw["clip"] in {clip for clip, _, _ in parse(playlist)},
                     "the raw import is not part of the matching playlist",
                 )
                 return [{**item, "playlist": str(playlist)}]
