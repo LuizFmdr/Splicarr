@@ -397,6 +397,20 @@ class ImageTests(unittest.TestCase):
         with self.assertRaisesRegex(disc.Review, "incomplete title set"):
             read(8, 2)
 
+    def test_pal_film_in_an_image(self):
+        film = self.image / "VIDEO_TS" / "title-01"
+        make_dvd(self.dvd, [(0, 5700)])
+        make_iso(self.image, self.dvd)
+        self.assertEqual(disc.movie(film.parent, 100), film)
+        make_dvd(self.dvd, [(0, 5700)], [(1, 5950)])
+        make_iso(self.image, self.dvd)
+        with self.assertRaisesRegex(disc.Review, "2 distinct cuts"):
+            disc.movie(film.parent, 100)
+        make_dvd(self.dvd, [(0, 5700)], ntsc=True)
+        make_iso(self.image, self.dvd)
+        with self.assertRaisesRegex(disc.Review, "0 distinct cuts"):
+            disc.movie(film.parent, 100)
+
     def test_the_folder_extracted_from_an_image_is_the_same_disc(self):
         make_dvd(self.dvd, [(0, 6000)])
         make_iso(self.image, self.dvd)
