@@ -37,6 +37,7 @@ SURE = 0.8  # share of lines that must land within half a second to trust a tran
 # show of short cartoons the right file had 0.5 to 0.9 and every other one less than 0.2.
 KNOWN = 0.35
 RESCAN = 600  # seconds between looks for new files
+PUT_BACK = ", original put back"  # in the detail of a file for as long as it is that copy
 STAMP = re.compile(rb"(\d{1,3}):(\d\d):(\d\d)[,.](\d{3})")
 
 
@@ -393,6 +394,7 @@ class Download:
     path: str
     blacklisted: bool
     title: str  # of the episode, empty for a movie
+    hi: bool  # for the hearing impaired
 
 
 class Bazarr:
@@ -476,6 +478,7 @@ class Bazarr:
                     str(sub),
                     entry.get("blacklisted") is True,
                     title,
+                    isinstance(spoken, dict) and spoken.get("hi") is True,
                 )
         return None
 
@@ -488,7 +491,17 @@ class Bazarr:
         """Search without downloading. The first one is the best guess for this episode."""
 
         def plain(text):
-            return " " + " ".join(re.findall(r"\w+", str(text).lower().replace("_", " "))) + " "
+            text = re.sub("['’]", "", str(text).lower()).replace("_", " ")
+            return " " + " ".join(re.findall(r"\w+", text)) + " "
+
+        def rank(row):
+            score = row.get("score")
+            return (
+                # A provider can number a season differently. Then only the title is right.
+                title.strip() != "" and title not in plain(row.get("release_info")),
+                -score if isinstance(score, int) else 0,
+                (row.get("hearing_impaired") == "True") != download.hi,
+            )
 
         found = self.rows("providers/" + download.kind, timeout=600, **download.ids)
         anything = "." + tag in SUBTITLES  # the file name has no language
@@ -500,11 +513,7 @@ class Bazarr:
             # Compare "pt" for "pt-BR". Bazarr writes regions in more than one way.
             and (anything or str(row.get("language")).lower()[:2] == tag[:2])
         ]
-        # A provider can number a season differently. Then only the title tells the right episode.
-        # Otherwise Bazarr's order stays, highest score first.
-        return sorted(
-            fits, key=lambda row: not title.strip() or title not in plain(row.get("release_info"))
-        )
+        return sorted(fits, key=rank)
 
     def fetch(self, download, candidate):
         """Download one candidate over the current file, whatever Bazarr's minimum score is."""
@@ -544,7 +553,7 @@ class Checker:
         return "|".join(f"{f.stat().st_size}:{f.stat().st_mtime_ns}" for f in (video, sub))
 
     def row(self, sub):
-        query = "SELECT stamp, status, checked, downloads FROM subtitles WHERE path = ?"
+        query = "SELECT stamp, status, checked, downloads, detail FROM subtitles WHERE path = ?"
         return self.db.execute(query, (str(sub),)).fetchone()
 
     def settled(self, video, sub):
@@ -608,6 +617,11 @@ class Checker:
             backup.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(sub, backup)
 
+    def set_aside(self, sub):
+        """Keep an outdated original under another name, where Undo does not find it."""
+        backup = self.backup(sub)
+        backup.replace(backup.with_name(f"{backup.name}.{time.time_ns()}"))
+
     def folder(self, folder):
         videos, found = pairs(folder)
         self.seen = {sub: self.stamp(video, sub) for sub, video in found.items()}
@@ -632,7 +646,7 @@ class Checker:
                 file = self.seen[sub].split("|")[1]
                 if row and row[1] != "requested" and row[0].split("|")[-1] != file:
                     # An upgrade, for example. Undo must not bring back what it replaced.
-                    backup.replace(backup.with_name(f"{backup.name}.{time.time_ns()}"))
+                    self.set_aside(sub)
             try:
                 report, moved = measure(video, sub.name, contents[sub], self.state)
             except (Unreadable, subprocess.TimeoutExpired) as error:
@@ -747,6 +761,8 @@ class Checker:
 
     def download(self, video, sub, detail):
         row = self.row(sub)
+        if row and row[0] == self.seen[sub] and PUT_BACK in row[4]:
+            detail += PUT_BACK
         if not self.fix:
             self.record(video, sub, "wrong", detail)
         elif not self.bazarr:
@@ -788,24 +804,53 @@ class Checker:
                 self.record(video, sub, "waiting", f"{detail}, {error}", -1)
 
     def put_back(self):
-        """Return the original of every file that Bazarr deleted and did not replace in time."""
+        """Return the original of every file that Bazarr deleted and did not replace in time.
+
+        When the replacement comes later under another name, take the original away again.
+        """
         if not self.fix:
             return
         rows = self.db.execute(
-            "SELECT path, detail FROM subtitles WHERE status = 'requested' AND checked < ?",
-            (time.time() - ARRIVAL,),
+            "SELECT path, stamp, detail, checked FROM subtitles WHERE status = 'requested'"
         ).fetchall()
-        for name, detail in rows:
+        for name, mark, detail, asked in rows:
             sub = Path(name)
-            if sub.exists() or not sub.parent.is_dir() or not self.backup(sub).exists():
+            if not sub.parent.is_dir() or not self.backup(sub).exists():
+                continue
+            back = sub.exists()
+            if (PUT_BACK not in detail) if back else (time.time() - asked < ARRIVAL):
                 continue
             if self.bazarr and self.bazarr.working_on(sub):
                 continue
             try:
                 with alone(self.state, sub.parent):
-                    self.return_original(sub, detail)
+                    if back:
+                        self.remove_returned(sub, mark, asked)
+                    else:
+                        self.return_original(sub, detail)
             except OSError as error:
                 print("subtitle not put back", json.dumps(sub.name), error, flush=True)
+
+    def close(self, sub):
+        self.set_aside(sub)
+        with self.db:
+            self.db.execute("DELETE FROM subtitles WHERE path = ?", (str(sub),))
+
+    def remove_returned(self, sub, mark, asked):
+        """Remove a wrong file that was put back, once its replacement has another name."""
+        found = pairs(sub.parent)[1]
+        if not (video := found.get(sub)) or self.stamp(video, sub) != mark:
+            return
+        if sub.read_bytes() == self.original(sub) and any(
+            owner == video
+            and other != sub
+            and language(video, other) == language(video, sub)
+            and other.stat().st_mtime > asked
+            for other, owner in found.items()
+        ):
+            sub.unlink()
+            self.close(sub)
+            print("subtitle replaced under another name", json.dumps(sub.name), flush=True)
 
     def return_original(self, sub, detail):
         videos, found = pairs(sub.parent)
@@ -815,8 +860,7 @@ class Checker:
             for other, owner in found.items()
         ):
             # The video is gone, or the replacement has another name such as .hi.srt.
-            with self.db:
-                self.db.execute("DELETE FROM subtitles WHERE path = ?", (str(sub),))
+            self.close(sub)
             return
         partial = sub.with_name(f".{sub.name}.partial")
         try:
@@ -826,7 +870,7 @@ class Checker:
             partial.unlink(missing_ok=True)
         self.seen.pop(sub, None)
         # Still open. The next try picks a candidate itself.
-        self.record(video, sub, "requested", f"{detail}, nothing came yet, original put back")
+        self.record(video, sub, "requested", detail + PUT_BACK)
 
 
 def checker(cfg, state, grace=0, since=0):

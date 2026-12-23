@@ -94,7 +94,7 @@ class FakeBazarr:
             "subtitles_path": str(self.sub),
             "subs_id": subs_id,
             "provider": subs_id and "example",
-            "language": {"code2": "en"},
+            "language": {"code2": "en", "hi": False},
             "blacklisted": False,
         }
 
@@ -146,6 +146,8 @@ class FakeBazarr:
             if self.automatic:
                 self.arrive(1, self.automatic.pop(0))
         else:
+            if form["hi"] == "True":
+                self.sub = self.sub.with_suffix(".hi.srt")
             self.arrive(2, form["subtitle"])
 
 
@@ -463,6 +465,83 @@ class CheckerTests(unittest.TestCase):
                 self.assertEqual((form["subtitle"], form["hi"]), ("good", "False"))
                 work.folder(self.season)
                 self.assertEqual((self.rows(work), sub.read_text()), ({"E1": "ok"}, "good"))
+
+    def returned(self):
+        """A wrong file that was put back, after which only a file for the deaf is on offer."""
+        fake, sub, work = self.bazarr()
+        fake.offer("d0")
+        fake.offer("good", hearing_impaired="True")
+        work.folder(self.season)
+        self.assertFalse(sub.exists())
+        self.later(work)
+        return fake, sub, work
+
+    def test_a_wrong_file_goes_when_its_replacement_has_another_name(self):
+        fake, sub, work = self.returned()
+        work.put_back()
+        self.assertEqual(sub.read_text(), "d0")
+        self.later(work)
+        work.folder(self.season)
+        self.assertEqual(sub.read_text(), "d0")
+        # The request is older than the file that it brought.
+        work.db.execute("UPDATE subtitles SET checked = checked - 1")
+        work.put_back()
+        new = sub.with_suffix(".hi.srt")
+        self.assertEqual((sub.exists(), new.read_text(), work.row(sub)), (False, "good", None))
+        kept = [file.read_text() for file in work.backup(sub).parent.iterdir()]
+        self.assertEqual(kept, ["d0"])
+        work.folder(self.season)
+        self.assertEqual((work.row(new)[1], len(fake.posts)), ("ok", 2))
+        # Undo of a later repair must not bring the wrong episode back.
+        self.fits |= {("E1", "late"): answer(900)}
+        sub.write_text("late")
+        work.folder(self.season)
+        self.assertEqual((sub.read_text(), work.original(sub)), ("synced late", b"late"))
+
+    def test_only_the_file_that_was_put_back_is_removed(self):
+        def older(sub, work):
+            os.utime(sub.with_suffix(".hi.srt"), (1000, 1000))
+
+        def edited(sub, work):
+            sub.write_text("mine")
+
+        def same_text_by_hand(sub, work):
+            os.utime(sub, (1000, 1000))
+
+        def never_deleted(sub, work):
+            work.db.execute("UPDATE subtitles SET detail = 'belongs to E2'")
+
+        def other_language(sub, work):
+            sub.with_suffix(".hi.srt").rename(sub.with_name("E1.pt.srt"))
+
+        for change in (older, edited, same_text_by_hand, never_deleted, other_language):
+            with self.subTest(change.__name__):
+                for file in self.season.iterdir():
+                    file.unlink()
+                shutil.rmtree(self.state / "replaced", ignore_errors=True)
+                _, sub, work = self.returned()
+                work.db.execute("UPDATE subtitles SET checked = 0")
+                work.folder(self.season)
+                work.db.execute("UPDATE subtitles SET checked = checked - 1")
+                change(sub, work)
+                work.put_back()
+                self.assertTrue(sub.exists())
+                self.assertIsNotNone(work.row(sub))
+                work.db.execute("DELETE FROM subtitles")
+                work.db.commit()
+
+    def test_the_best_candidate_comes_first(self):
+        fake, sub, work = self.bazarr(title="Benson's Pig")
+        source = work.bazarr.source(fake.video, sub)
+        fake.offer("deaf", score=86, hearing_impaired="True")
+        fake.offer("plain", score=86)
+        fake.offer("low", score=70)
+        names = [row["subtitle"] for row in work.bazarr.candidates(source, "en")]
+        self.assertEqual(names, ["plain", "deaf", "low"])
+        fake.offer("titled", "Show.S01E02.Bensons.Pig.720p", score=60)
+        fake.offer("curly", "Show S01E02 Benson’s Pig", score=50)
+        names = [row["subtitle"] for row in work.bazarr.candidates(source, "en")]
+        self.assertEqual(names, ["titled", "curly", "plain", "deaf", "low"])
 
     def test_nothing_is_put_back_next_to_a_replacement_with_another_name(self):
         fake, sub, work = self.bazarr()
