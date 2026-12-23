@@ -1,4 +1,4 @@
-"""Conservative, read-only BDMV and VIDEO_TS inspection and playlist matching."""
+"""Conservative, read-only BDMV, VIDEO_TS and DVD image inspection and playlist matching."""
 
 import hashlib
 import json
@@ -33,8 +33,11 @@ def require(ok, reason):
 
 def discover(root):
     """Bound traversal and never follow links supplied by a download."""
+    if root.is_file():
+        return [open_image(root)]
     result = []
     dvds = []
+    images = []
     problem = ""
 
     def unreadable(error):
@@ -51,18 +54,23 @@ def discover(root):
             dvds.append(d)
         for name in dirs + files:
             if (d / name).is_symlink():
-                require(name.upper() not in ("BDMV", "VIDEO_TS"), "symlink inside download")
+                disc = name.upper() in ("BDMV", "VIDEO_TS") or name.lower().endswith(".iso")
+                require(not disc, "symlink inside download")
                 problem = "symlink inside download"
             require(name.upper() not in ("AACS", "BDSVM"), "protected disc layout")
-            require(not name.lower().endswith(".iso"), "ISO requires review")
         for name in files:
             if not (d / name).is_file():
                 problem = problem or "special file inside download"
+            elif name.lower().endswith(".iso"):
+                images.append(d / name)
+    # Look into every image. One that is not a DVD could be another Blu-ray of the release.
+    images = [open_image(image) for image in images]
     # A Blu-ray release can include a DVD copy of the same film.
     if not result:
         for d in dvds:
             require(d.name == "VIDEO_TS" and (d / "VIDEO_TS.IFO").is_file(), "incomplete VIDEO_TS")
-        result = dvds
+        # Prefer an image to the folder extracted from it, which can still be growing.
+        result = images + [d for d in dvds if not any(same_dvd(image, d) for image in images)]
     # Ordinary downloads may hold links. Only a disc has to be free of them.
     require(not (result and problem), problem)
     return sorted(result)
@@ -70,6 +78,101 @@ def discover(root):
 
 def is_dvd(playlist):
     return playlist.parent.name == "VIDEO_TS"
+
+
+def image_of(disc):
+    """Return the ISO image a VIDEO_TS folder is in. Its path looks like Film.iso/VIDEO_TS."""
+    image = disc.parent
+    return image if image.suffix.lower() == ".iso" and image.is_file() else None
+
+
+def open_image(image):
+    disc = image / "VIDEO_TS"
+    require(dvd_file(disc / "VIDEO_TS.IFO"), "no DVD found in the ISO image")
+    return disc
+
+
+def dvd_file(path):
+    """Return the file on disk that holds a DVD file, and where in it that starts and its size."""
+    image = image_of(path.parent)
+    if image:
+        found = find_in_image(image, path.name)
+        return found and (image, *found)
+    return (path, 0, path.stat().st_size) if path.is_file() else None
+
+
+def find_in_image(image, wanted):
+    """Find a file of the VIDEO_TS folder in an ISO image. Return its position and size.
+
+    DVD players and FFmpeg go by the UDF file system. On a DVD that has one partition, and
+    each file is in one piece.
+    """
+    end = image.stat().st_size
+    with image.open("rb") as inp:
+
+        def read(at, size=SECTOR):
+            require(at + size <= end, "incomplete ISO image")
+            inp.seek(at)
+            return inp.read(size)
+
+        def number(data, at, size=4):
+            return int.from_bytes(data[at : at + size], "little")
+
+        def descriptor(block, tag):
+            data = read((partition + block) * SECTOR)
+            require(number(data, 0, 2) == tag, "damaged ISO image")
+            return data
+
+        def contents(block, kind):
+            """Return the position and size of a folder (4) or file (5) from its entry."""
+            entry = descriptor(block, 261)
+            size, pieces = number(entry, 56, 8), 176 + number(entry, 168)
+            step, stop = {0: 8, 1: 16}.get(entry[34] & 7), pieces + number(entry, 172)
+            require(entry[27] == kind and step and stop <= SECTOR, "damaged ISO image")
+            start, found = number(entry, pieces + 4) * SECTOR, 0
+            for at in range(pieces, stop, step):
+                length, place = number(entry, at), number(entry, at + 4) * SECTOR
+                if length:
+                    # The top two bits mark a piece that was never written.
+                    in_order = length < 2**30 and place == start + found
+                    require(in_order, "scattered file in the ISO image")
+                found += length
+            require(size <= found, "damaged ISO image")
+            start += partition * SECTOR
+            require(start + size <= end, "incomplete ISO image")
+            return start, size
+
+        def folder(block):
+            """Map the names in a folder to the blocks of their entries."""
+            at, size = contents(block, 4)
+            require(size <= 1_000_000, "oversized folder in the ISO image")
+            data, at, found = read(at, size), 0, {}
+            while at + 38 <= size and number(data, at, 2) == 257:
+                name = at + 38 + number(data, at + 36, 2)
+                after = name + data[at + 19]
+                # Skip deleted files and the parent folder.
+                if after <= size and not data[at + 18] & 12:
+                    code = "utf-16-be" if data[name : name + 1] == b"\x10" else "latin-1"
+                    text = data[name + 1 : after].decode(code, "replace").upper()
+                    found.setdefault(text, number(data, at + 24))
+                at += after - at + 3 & ~3
+            return found
+
+        anchor = read(256 * SECTOR) if end >= 257 * SECTOR else b""
+        if number(anchor, 0, 2) != 2:
+            return None
+        found = {}
+        for sector in range(min(number(anchor, 16) // SECTOR, 64)):
+            data = read((number(anchor, 20) + sector) * SECTOR)
+            found.setdefault(number(data, 0, 2), data)
+        require(5 in found and 6 in found, "damaged ISO image")
+        volume, partition = found[6], number(found[5], 188)
+        blu_ray = "Blu-ray ISO images are not supported"
+        require(b"*UDF Metadata Partition" not in volume, blu_ray)
+        root = folder(number(descriptor(number(volume, 252), 256), 404))
+        require("BDMV" not in root, blu_ray)
+        files = folder(root["VIDEO_TS"]) if "VIDEO_TS" in root else {}
+        return contents(files[wanted], 5) if wanted in files else None
 
 
 def playlists(disc):
@@ -86,12 +189,26 @@ def title_number(playlist):
     return int(playlist.name.removeprefix("title-"))
 
 
+def index_bytes(path):
+    file, at, size = dvd_file(path) or (None, 0, 0)
+    require(file, f"missing {path.name}")
+    require(not file.is_symlink(), "linked DVD index")
+    require(size <= 4_000_000, "oversized DVD index")
+    with file.open("rb") as inp:
+        inp.seek(at)
+        return inp.read(size)
+
+
+def same_dvd(disc, other):
+    """Tell if two folders hold the same disc. An index lists the address of every scene."""
+    count = read_ifo(disc / "VIDEO_TS.IFO")(0x3E)
+    names = ["VIDEO_TS.IFO", *(f"VTS_{n:02}_0.IFO" for n in range(1, count + 1))]
+    return all(index_bytes(disc / name) == index_bytes(other / name) for name in names)
+
+
 def read_ifo(path):
     """Return a bounds-checked reader of the big-endian numbers in a DVD index."""
-    require(path.is_file(), f"missing {path.name}")
-    require(not path.is_symlink(), "linked DVD index")
-    require(path.stat().st_size <= 4_000_000, "oversized DVD index")
-    data = path.read_bytes()
+    data = index_bytes(path)
     kind = b"DVDVIDEO-VMG" if path.name == "VIDEO_TS.IFO" else b"DVDVIDEO-VTS"
     require(data.startswith(kind), "invalid DVD index")
 
@@ -450,25 +567,29 @@ def title_reader(playlist, title_set):
     """Return a sector reader across the VOB files of a title set, and their total size."""
     files = []
     for n in range(1, 10):
-        file = playlist.parent / f"VTS_{title_set:02}_{n}.VOB"
-        if not file.is_file():
+        part = dvd_file(playlist.parent / f"VTS_{title_set:02}_{n}.VOB")
+        if not part:
             break
+        file, start, _ = part
         require(file.resolve() == file, "linked source clip")
-        files.append((file, file.stat().st_size))
+        # FFmpeg reads an image on from the first part, wherever the others are.
+        adjoins = not files or files[-1][0] != file or sum(files[-1][1:]) == start
+        require(adjoins, "scattered file in the ISO image")
+        files.append(part)
 
     def read(sector, count):
         data, at = b"", sector * SECTOR
-        for file, size in files:
+        for file, start, size in files:
             if at < size and len(data) < count * SECTOR:
                 with file.open("rb") as inp:
-                    inp.seek(at)
-                    data += inp.read(count * SECTOR - len(data))
+                    inp.seek(start + at)
+                    data += inp.read(min(count * SECTOR - len(data), size - at))
                 at = size
             at -= size
         require(len(data) == count * SECTOR, f"incomplete title set {title_set}")
         return data
 
-    return read, sum(size for _, size in files)
+    return read, sum(size for _, _, size in files)
 
 
 def is_navigation(data, at):

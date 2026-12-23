@@ -110,8 +110,8 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(disc.Review, "play item"):
             disc.parse(p)
 
-    def test_reject_protected_and_images(self):
-        for name in ("AACS", "bdsvm", "image.ISO"):
+    def test_reject_protected(self):
+        for name in ("AACS", "bdsvm"):
             path = self.root / name
             path.mkdir()
             with self.assertRaises(disc.Review):
@@ -360,6 +360,217 @@ class DvdTests(unittest.TestCase):
             number("Show S02 DVD4", "Show S02 DVD5")
 
 
+class ImageTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "download"
+        self.root.mkdir()
+        self.dvd = self.root.parent / "VIDEO_TS"
+        self.image = self.root / "FILM.ISO"
+
+    def patch(self, offset, value):
+        with self.image.open("r+b") as stream:
+            stream.seek(offset)
+            stream.write(value)
+
+    def test_titles_match_those_in_the_folder(self):
+        make_dvd(self.dvd, [(0, 3000), (1, 2900)], [(2, 90)])
+        # Titles continue in the next file, and a file can end inside a cell.
+        vob = self.dvd / "VTS_01_1.VOB"
+        data = vob.read_bytes()
+        vob.write_bytes(data[: 4 * 2048])
+        (self.dvd / "VTS_01_2.VOB").write_bytes(data[4 * 2048 :])
+        make_iso(self.image, self.dvd)
+        (self.root / "FILM.MDS").write_bytes(b"MEDIA DESCRIPTOR")
+        inside = self.image / "VIDEO_TS"
+        self.assertEqual(disc.discover(self.root), [inside])
+        self.assertEqual(disc.discover(self.image), [inside])
+        self.assertEqual(disc.movie(inside, 100), inside / "title-01")
+        self.assertEqual(
+            {cut: path.name for cut, path in disc.titles(inside).items()},
+            {cut: path.name for cut, path in disc.titles(self.dvd).items()},
+        )
+        self.assertEqual(disc.check_source(inside / "title-01"), 6 * 2048)
+        read, size = disc.title_reader(inside / "title-01", 1)
+        self.assertEqual((read(0, 9), size), (data, len(data)))
+        with self.assertRaisesRegex(disc.Review, "incomplete title set"):
+            read(8, 2)
+
+    def test_the_folder_extracted_from_an_image_is_the_same_disc(self):
+        make_dvd(self.dvd, [(0, 6000)])
+        make_iso(self.image, self.dvd)
+        copy = self.root / "FILM" / "VIDEO_TS"
+        shutil.copytree(self.dvd, copy)
+        self.assertEqual(disc.discover(self.root), [self.image / "VIDEO_TS"])
+        # The first index of a disc can be like that of another disc in the series.
+        make_dvd(copy, [(0, 5000)])
+        first = "VIDEO_TS.IFO"
+        self.assertEqual((copy / first).read_bytes(), (self.dvd / first).read_bytes())
+        self.assertEqual(disc.discover(self.root), [copy, self.image / "VIDEO_TS"])
+        (copy / "VTS_01_0.IFO").unlink()
+        with self.assertRaisesRegex(disc.Review, "missing VTS_01_0.IFO"):
+            disc.discover(self.root)
+
+    def test_season_on_several_images(self):
+        for folder, names in (
+            ("Show S02", ("SHOW_DISC1.ISO", "SHOW_DISC2.ISO")),
+            ("Show", ("Show S02 D01.iso", "Show S02 D02.iso")),
+        ):
+            root = self.root / folder
+            root.mkdir()
+            # The files come in the wrong order, and each disc has other lengths.
+            for n in (1, 0):
+                first, second = [(1, 1380 + n)], [(2, 1400 + n)]
+                make_dvd(self.dvd, [*first, *second], second, first)
+                make_iso(root / names[n], self.dvd)
+            catalog = [{"seasonNumber": 2, "episodeNumber": i, "id": 100 + i} for i in range(1, 5)]
+            found = disc.season_map(disc.discover(root), catalog, 2, 24, root)
+            titles = ("title-03", "title-02")
+            self.assertEqual(
+                list(found.values()), [root / n / "VIDEO_TS" / t for n in names for t in titles]
+            )
+            self.assertEqual(
+                [round(disc.length(disc.parse(path))) for path in found.values()],
+                [1380, 1400, 1381, 1401],
+            )
+        # A download can also be one image, without a folder around it.
+        single = root / names[0]
+        self.assertEqual(
+            list(disc.season_map(disc.discover(single), catalog[:2], 2, 24, single).values()),
+            [single / "VIDEO_TS" / t for t in titles],
+        )
+        (root / names[1]).rename(root / "Show S02 extras.iso")
+        with self.assertRaisesRegex(disc.Review, "missing disc number"):
+            disc.season_map(disc.discover(root), catalog, 2, 24, root)
+
+    def test_images_that_are_not_a_dvd(self):
+        make_dvd(self.dvd, [(0, 6000)])
+        for size in (0, 2048, 600_000):
+            self.image.write_bytes(bytes(size))
+            with self.assertRaisesRegex(disc.Review, "no DVD found"):
+                disc.discover(self.root)
+        make_iso(self.image, self.dvd, "SETUP")
+        with self.assertRaisesRegex(disc.Review, "no DVD found"):
+            disc.discover(self.root)
+        make_iso(self.image, self.dvd, "BDMV")
+        # Not even next to a readable Blu-ray, because it could be the next disc.
+        make_pl(self.root / "Film" / "BDMV", 1, (1, 6000))
+        with self.assertRaisesRegex(disc.Review, "Blu-ray ISO images are not supported"):
+            disc.discover(self.root)
+        # A Blu-ray usually has a second kind of partition for its folders.
+        make_iso(self.image, self.dvd)
+        self.assertEqual(disc.discover(self.root), [self.root / "Film" / "BDMV"])
+        self.patch(259 * 2048 + 451, b"*UDF Metadata Partition")
+        with self.assertRaisesRegex(disc.Review, "Blu-ray ISO images are not supported"):
+            disc.discover(self.root)
+
+    def test_links(self):
+        make_dvd(self.dvd, [(0, 6000)])
+        outside = self.root.parent / "outside.iso"
+        make_iso(outside, self.dvd)
+        self.image.symlink_to(outside)
+        with self.assertRaisesRegex(disc.Review, "symlink"):
+            disc.discover(self.root)
+        with self.assertRaisesRegex(disc.Review, "linked"):
+            disc.movie(self.image / "VIDEO_TS", 100)
+        self.image.unlink()
+        # Inside an image, a link is an entry of another kind.
+        make_iso(self.image, self.dvd)
+        self.patch(entry_of(self.image, b"VTS_01_0.IFO") + 27, b"\x0c")
+        with self.assertRaisesRegex(disc.Review, "damaged ISO image"):
+            disc.movie(self.image / "VIDEO_TS", 100)
+
+    def test_folder_named_like_an_image(self):
+        dvd = self.image / "VIDEO_TS"
+        make_dvd(dvd, [(0, 6000)])
+        self.assertEqual(disc.discover(self.root), [dvd])
+        self.assertEqual(disc.movie(dvd, 100), dvd / "title-01")
+
+    def test_files_in_pieces(self):
+        make_dvd(self.dvd, [(0, 6000)])
+        make_iso(self.image, self.dvd)
+        title = self.image / "VIDEO_TS" / "title-01"
+        entry = entry_of(self.image, b"VTS_01_1.VOB")
+        with self.image.open("rb") as stream:
+            stream.seek(entry + 180)
+            start = int.from_bytes(stream.read(4), "little")
+
+        def pieces(*parts, size=0):
+            made = [n.to_bytes(4, "little") for part in parts for n in part]
+            self.patch(entry + 172, (4 * len(made)).to_bytes(4, "little") + b"".join(made))
+
+        # A file near 1 GiB needs two pieces, because the length of one has 30 bits.
+        pieces((2048, start), (4096, start + 1))
+        self.assertEqual(disc.check_source(title), 3 * 2048)
+        pieces((2048, start), (4096, start + 2))
+        with self.assertRaisesRegex(disc.Review, "scattered"):
+            disc.check_source(title)
+        pieces((2048, start), (2**30 + 4096, start + 1))
+        with self.assertRaisesRegex(disc.Review, "scattered"):
+            disc.check_source(title)
+        pieces((2048, start))
+        with self.assertRaisesRegex(disc.Review, "damaged"):
+            disc.check_source(title)
+        # The longer form of a piece also names its partition.
+        self.patch(entry + 34, b"\1")
+        pieces((6144, start, 0, 0))
+        self.assertEqual(disc.check_source(title), 3 * 2048)
+
+        # FFmpeg expects each part of a title set right after the one before.
+        vob = self.dvd / "VTS_01_1.VOB"
+        data = vob.read_bytes()
+        vob.write_bytes(data[:2048])
+        (self.dvd / "VTS_01_2.VOB").write_bytes(data[2048:])
+        make_iso(self.image, self.dvd)
+        self.assertEqual(disc.check_source(title), 3 * 2048)
+        (self.dvd / "VTS_01_1.VOBX").write_bytes(bytes(2048))
+        make_iso(self.image, self.dvd)
+        with self.assertRaisesRegex(disc.Review, "scattered"):
+            disc.check_source(title)
+
+    def test_every_truncated_image_is_held(self):
+        make_dvd(self.dvd, [(0, 6000)])
+        make_iso(self.image, self.dvd)
+        whole = self.image.read_bytes()
+        for size in range(255 * 2048, len(whole), 1024):
+            self.image.write_bytes(whole[:size])
+            with self.subTest(size=size), self.assertRaises(disc.Review):
+                disc.check_source(disc.movie(disc.discover(self.root)[0], 100))
+
+    def test_malformed_images_are_held_or_read_the_same(self):
+        make_dvd(self.dvd, [(0, 6000)])
+        make_iso(self.image, self.dvd)
+        whole = self.image.read_bytes()
+        entry = entry_of(self.image, b"VIDEO_TS.IFO")
+        # The descriptors, the folders and the entry of one file.
+        blocks = [n * 2048 for n in (256, 258, 259, *range(261, 266))] + [entry]
+        held = 0
+        for at in (at + n for at in blocks for n in range(480) if any(whole[at + n : at + n + 4])):
+            for value in (b"\0", b"\x7f", b"\xff\xff\xff\xff"):
+                self.patch(at, value)
+                with self.subTest(at=at, value=value):
+                    try:
+                        found = disc.movie(disc.discover(self.root)[0], 100)
+                        self.assertEqual(disc.check_source(found), 3 * 2048)
+                    except disc.Review:
+                        held += 1
+                self.patch(at, whole[at : at + len(value)])
+        self.assertGreater(held, 100)
+
+    def test_damaged_or_encrypted_media(self):
+        make_dvd(self.dvd, [(0, 6000)])
+        make_iso(self.image, self.dvd)
+        title = self.image / "VIDEO_TS" / "title-01"
+        video, _ = disc.find_in_image(self.image, "VTS_01_1.VOB")
+        self.patch(video + 2048 + 0x14, b"\x90")
+        with self.assertRaisesRegex(disc.Review, "encrypted"):
+            disc.check_source(title)
+        self.patch(video + 2048 + 0x14, b"\0")
+        with self.assertRaisesRegex(disc.Review, "damaged"):
+            disc.check_source(title)
+
+
 def make_dvd(folder, *titles, ntsc=False):
     """Write one title set. Titles list (cell, seconds). Each cell has three sectors."""
     folder.mkdir(parents=True, exist_ok=True)
@@ -369,6 +580,7 @@ def make_dvd(folder, *titles, ntsc=False):
 
     index = bytearray(2 * 2048)
     index[:12] = b"DVDVIDEO-VMG"
+    put(index, 0x3E, 1, 2)
     put(index, 0xC4, 1, 4)
     put(index, 2048, len(titles), 2)
     ifo = bytearray((3 + len(titles)) * 2048)
@@ -419,6 +631,59 @@ def make_dvd(folder, *titles, ntsc=False):
         else:
             put(vob, at + 0x2D, sector, 4)
     (folder / "VTS_01_1.VOB").write_bytes(vob)
+
+
+def make_iso(image, folder, name="VIDEO_TS"):
+    """Write the files of a folder as a UDF image. Each entry and folder has its own block."""
+
+    def block(tag, *values):
+        data = bytearray(2048)
+        for offset, value, size in ((0, tag, 2), *values):
+            data[offset : offset + size] = value.to_bytes(size, "little")
+        return data
+
+    def entry(kind, start, size):
+        return block(
+            261, (27, kind, 1), (56, size, 8), (172, 8, 4), (176, size, 4), (180, start, 4)
+        )
+
+    def listing(names, first):
+        # Every folder starts with a nameless entry for its parent.
+        data = block(257, (18, 10, 1))[:40]
+        for n, text in enumerate(names):
+            text = b"\x08" + text.encode()
+            data += block(257, (19, len(text), 1), (24, first + n, 4))[:38] + text
+            data += bytes(-len(data) % 4)
+        return data
+
+    files = sorted(folder.iterdir())
+    root, inside = listing([name], 3), listing([file.name for file in files], 5)
+    blocks = [
+        block(256, (404, 1, 4)),
+        entry(4, 2, len(root)),
+        root,
+        entry(4, 4, len(inside)),
+        inside,
+    ]
+    place = len(blocks) + len(files)
+    contents = [file.read_bytes() for file in files]
+    for data in contents:
+        blocks.append(entry(5, place, len(data)))
+        place += -(-len(data) // 2048)
+    anchor = block(2, (16, 3 * 2048, 4), (20, 258, 4))
+    partition = block(5, (188, 261, 4), (192, place, 4))
+    volume = block(6, (212, 2048, 4), (252, 0, 4), (264, 6, 4), (268, 1, 4), (440, 0x601, 2))
+    with image.open("wb") as stream:
+        stream.seek(256 * 2048)
+        for data in (anchor, bytes(2048), partition, volume, block(8), *blocks, *contents):
+            stream.write(data + bytes(-len(data) % 2048))
+
+
+def entry_of(image, name):
+    """Find the entry that describes a file in an image made above."""
+    data = image.read_bytes()
+    at = data.index(name) - 39
+    return (261 + int.from_bytes(data[at + 24 : at + 28], "little")) * 2048
 
 
 def make_clip(bd, ident):

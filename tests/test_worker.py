@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from splicarr import web, worker
 from splicarr.arr import Arr
 from splicarr.config import settings
-from tests.test_disc import make_clip, make_dvd, make_pl
+from tests.test_disc import make_clip, make_dvd, make_iso, make_pl
 
 
 class WorkerCase(unittest.TestCase):
@@ -243,6 +243,95 @@ class WorkerTests(WorkerCase):
         self.tv.api = Mock(return_value=[{"quality": {"name": "DVD"}}])
         body = self.tv.payload({"target": 2, "episode": 1}, "sample", Path("/a/b.mkv"), 576, [])
         self.assertEqual(body["files"][0]["quality"]["quality"], {"name": "DVD"})
+
+    def image(self, *titles):
+        """Replace the Blu-ray by an ISO image of a DVD, with the file that ripping tools add."""
+        shutil.rmtree(self.bd)
+        dvd = self.cfg.downloads.parent / "VIDEO_TS"
+        make_dvd(dvd, *titles)
+        image = self.bd.with_name("FEATURE.ISO")
+        make_iso(image, dvd)
+        image.with_name("FEATURE.MDS").write_bytes(b"MEDIA DESCRIPTOR")
+        api = self.app.api.side_effect
+        self.app.api.side_effect = lambda endpoint, *args, **params: (
+            [{"quality": {"name": "DVD-R"}}]
+            if endpoint == "qualitydefinition"
+            else api(endpoint, *args, **params)
+        )
+        context = patch.object(worker.media, "inspect", return_value=(6144, self.info, 576))
+        context.start()
+        self.addCleanup(context.stop)
+        return image
+
+    def test_dvd_image_is_matched_and_imported(self):
+        image = self.image([(0, 6000)], [(1, 600)])
+        for path in ("/incoming/Feature", "/incoming/Feature/FEATURE.ISO"):
+            with self.subTest(path=path):
+                (item,) = worker.plan(self.app, [dict(self.row, outputPath=path)], self.cfg)
+                self.assertEqual(item["playlist"], str(image / "VIDEO_TS" / "title-01"))
+        self.start()
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertEqual(self.convert.call_args.args[0], image / "VIDEO_TS" / "title-01")
+        self.assertTrue(
+            self.posts[0]["files"][0]["path"].endswith("/Feature (2001) - 576p DVD REMUX.mkv")
+        )
+
+    def test_retry_imports_an_image_that_an_older_version_held(self):
+        self.image([(0, 6000)])
+        with patch.object(worker, "plan", side_effect=worker.Review("ISO requires review")):
+            self.start()
+        self.poll()
+        self.assertEqual(self.job()["status"], "review")
+        self.assertEqual(self.job()["reason"], "ISO requires review")
+        web.act({**next(web.jobs(self.cfg)), "action": "retry"})
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertNotIn("reason", self.job())
+        self.assertEqual(len(self.posts), 1)
+
+    def test_title_chosen_from_one_of_two_images(self):
+        first = self.image([(0, 6000)])
+        second = first.with_name("BONUS.ISO")
+        make_dvd(self.cfg.downloads.parent / "VIDEO_TS", [(0, 5900)])
+        make_iso(second, self.cfg.downloads.parent / "VIDEO_TS")
+        self.start()
+        self.assertEqual(self.job()["reason"], "multiple movie discs")
+        held = next(web.jobs(self.cfg))
+        titles = [str(image / "VIDEO_TS" / "title-01") for image in (first, second)]
+        self.assertEqual([p["playlist"] for p in held["choices"]["playlists"]], titles)
+        (name,) = held["choices"]["names"]
+        web.act({**held, "action": "choose", "picks": {name: titles[1]}})
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertEqual(str(self.convert.call_args.args[0]), titles[1])
+
+    def test_linked_or_unreadable_image(self):
+        image = self.image([(0, 6000)])
+        row = dict(self.row, outputPath="/incoming/Feature/linked.iso")
+        image.with_name("linked.iso").symlink_to(image)
+        with self.assertRaisesRegex(worker.Review, "linked ISO image"):
+            worker.plan(self.app, [row], self.cfg)
+        image.with_name("linked.iso").unlink()
+        os.mkfifo(image.with_name("linked.iso"))
+        with self.assertRaisesRegex(worker.Review, "unreadable"):
+            worker.plan(self.app, [row], self.cfg)
+        with self.assertRaisesRegex(worker.Review, "special file"):
+            worker.plan(self.app, [self.row], self.cfg)
+
+    def test_image_changed_during_remux_never_reaches_import(self):
+        image = self.image([(0, 6000)])
+        other = self.cfg.downloads.parent / "VIDEO_TS"
+
+        def swap(*args):
+            make_dvd(other, [(0, 5990)])
+            make_iso(image, other)
+            return self.write_video(*args)
+
+        self.convert.side_effect = swap
+        self.start()
+        self.assertIn("changed during remux", self.job()["reason"])
+        self.assertFalse(self.posts)
 
     def test_ambiguous_and_existing(self):
         make_pl(self.bd, 2, (2, 5999))

@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shutil
 import time
 from contextlib import redirect_stdout
 from dataclasses import replace
@@ -13,7 +14,7 @@ from urllib.error import HTTPError
 from splicarr import web, worker
 from splicarr.__main__ import status
 from splicarr.arr import Arr
-from tests.test_disc import make_clip, make_pl
+from tests.test_disc import make_clip, make_dvd, make_iso, make_pl
 from tests.test_worker import WorkerCase
 
 
@@ -290,6 +291,7 @@ class DetectionTests(RawImportCase):
                 {"data": {**data, "droppedPath": "/incoming/Feature/feature.m2ts"}},
                 {"data": {**data, "droppedPath": "/incoming/Feature/feature.mkv"}},
                 {"data": {**data, "droppedPath": "/usenet/Feature/BDMV/STREAM/00001.m2ts"}},
+                {"data": {**data, "droppedPath": "/usenet/Feature/FEATURE.ISO"}},
                 {"data": {}},
             )
         ):
@@ -365,6 +367,65 @@ class ReplacementTests(RawImportCase):
         self.poll()
         self.held("since this decision")
         self.assertTrue(self.raw.is_file())
+
+    def blocked(self):
+        """A raw import held for a reason that goes away before the next retry."""
+        self.subtitle("Feature (2001) BR-DISK.en.srt")
+        library, self.cfg = self.cfg.library, replace(self.cfg, library=())
+        self.missed()
+        self.held("LIBRARY")
+        self.cfg = replace(self.cfg, library=library)
+
+    def test_confirmed_retry_needs_no_approval(self):
+        self.blocked()
+        self.act("retry", replace=True)
+        self.replaced()
+        self.assertEqual(len(self.posts), 1)
+        self.assertTrue((self.folder / "Feature (2001) Remux-1080p.en.srt").is_file())
+        self.assertNotIn("confirmed", self.job())
+
+    def test_unconfirmed_retry_still_needs_an_approval(self):
+        self.blocked()
+        self.act("retry", replace="yes")
+        self.assertEqual(self.shown()["status"], "planned")
+        self.assertTrue(self.raw.is_file())
+        self.assertFalse(self.posts)
+
+    def test_confirmed_retry_covers_only_the_file_it_named(self):
+        self.blocked()
+        web.act({**self.shown(), "action": "retry", "replace": True})
+        renamed = self.raw.rename(self.folder / "Feature (2001) renamed.m2ts")
+        self.library_file(40, renamed)
+        self.poll()
+        self.assertEqual(self.shown()["status"], "planned")
+        self.assertEqual(self.shown()["replaces"], str(renamed))
+        self.assertFalse(self.posts)
+        self.poll()
+        self.assertEqual(self.shown()["status"], "planned")
+
+    def test_confirmed_retry_does_not_guess_a_playlist(self):
+        self.blocked()
+        make_clip(self.bd, 2)
+        other = make_pl(self.bd, 2, (2, 6000))
+        self.act("retry", replace=True)
+        self.assertEqual(self.shown()["status"], "review")
+        self.assertTrue(self.shown()["choices"])
+        self.assertTrue(self.raw.is_file())
+        self.assertFalse(self.posts)
+        # The old confirmation is used up. A plain retry cannot fall back on it.
+        other.unlink()
+        self.act("retry")
+        self.assertEqual(self.shown()["status"], "planned")
+        self.assertFalse(self.posts)
+
+    def test_confirmed_retry_survives_a_wait(self):
+        self.blocked()
+        with patch.object(worker, "check_release", side_effect=worker.Later("not yet")):
+            self.act("retry", replace=True)
+        self.assertEqual(self.job()["status"], "active")
+        self.assertTrue(self.raw.is_file())
+        self.poll()
+        self.replaced()
 
     def test_undo_keeps_the_raw_import(self):
         self.missed()
@@ -516,6 +577,43 @@ class ReplacementTests(RawImportCase):
         self.act("approve")
         self.held("lost chapters")
         self.assertTrue(self.raw.is_file())
+
+    def image(self, *titles):
+        """Radarr also imports an ISO image as it is. This one is a DVD in a release folder."""
+        dvd = self.cfg.state.parent / "VIDEO_TS"
+        make_dvd(dvd, *titles)
+        self.clip = self.bd.parent / "FEATURE.ISO"
+        make_iso(self.clip, dvd)
+        shutil.rmtree(self.bd)
+        self.pl = self.clip
+        self.raw = self.folder / "Feature (2001) DVD.iso"
+        self.poll()
+        event = self.import_raw()
+        event["data"]["droppedPath"] = "/incoming/Feature/FEATURE.ISO"
+        self.poll()
+
+    def test_approval_replaces_a_raw_image(self):
+        self.image([(0, 6000)], [(1, 600)])
+        job = self.shown()
+        self.assertEqual((job["status"], job["label"]), ("planned", "FEATURE.ISO"))
+        self.assertEqual(job["replaces"], str(self.raw))
+        self.assertEqual(self.raw.stat().st_size, self.clip.stat().st_size)
+        self.act("approve")
+        self.replaced()
+        title = self.clip / "VIDEO_TS" / "title-01"
+        self.assertEqual(self.convert.call_args.args[0], title)
+        self.assertEqual(self.posts[0]["files"][0]["downloadId"], "sample")
+
+    def test_raw_image_that_needs_a_choice_or_has_changed(self):
+        self.image([(0, 6000)], [(1, 5990)])
+        self.held("2 distinct cuts")
+        self.assertTrue(self.raw.is_file())
+        self.assertEqual(len(self.shown()["choices"]["playlists"]), 2)
+        whole = self.clip.read_bytes()
+        self.clip.unlink()
+        self.clip.write_bytes(whole + bytes(2048))
+        self.act("retry")
+        self.held("no longer holds the stream")
 
 
 class ChangeTests(RawImportCase):

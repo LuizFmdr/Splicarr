@@ -398,6 +398,9 @@ def decide(cfg, body):
         request["identity"] = record["identity"]
     if action == "approve":
         request["items"] = record["items"]
+    # Only an explicit answer counts. A page from before an update sends none.
+    if action == "retry" and "raw" in record and body.get("replace") is True:
+        request["confirmed"] = record["raw"]["file"]
     if action == "choose":
         request.update(choices=record.get("choices"), items=chosen(record, body.get("picks")))
     folder = cfg.state / "requests"

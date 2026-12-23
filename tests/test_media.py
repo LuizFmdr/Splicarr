@@ -15,8 +15,8 @@ from splicarr.disc import Review
 from tests.test_disc import make_dvd, make_pl
 
 needs_dvd_tools = unittest.skipUnless(
-    all(shutil.which(t) for t in ("ffmpeg", "ffprobe", "mkvmerge", "dvdauthor")),
-    "requires media tools and dvdauthor",
+    all(shutil.which(t) for t in ("ffmpeg", "ffprobe", "mkvmerge", "dvdauthor", "genisoimage")),
+    "requires media tools, dvdauthor and genisoimage",
 )
 
 
@@ -208,6 +208,33 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(len(audio), 2)
         self.assertGreater(self.out.stat().st_size, 0)
 
+    def check_image(self, dvd, info):
+        """Put the disc in an ISO image. Its title has to give the MKV that the folder gave."""
+        image, folder = self.root / "disc.iso", self.root / "disc"
+        folder.mkdir()
+        dvd.rename(folder / "VIDEO_TS")
+        tool("genisoimage -quiet -dvd-video -o", image, folder)
+        (folder / "VIDEO_TS").rename(dvd)
+        folder.rmdir()
+        (inside,) = disc.discover(image)
+        self.assertEqual(disc.titles(inside).keys(), disc.titles(dvd).keys())
+        _, described, _ = media.inspect(inside / "title-01", Mock())
+        self.assertEqual(described, info)
+        output = self.root / "image.mkv"
+        self.assertEqual(media.convert(inside / "title-01", output, described, Mock()), [])
+        image.unlink()
+
+        def contents(file):
+            # FFmpeg can mix the same packets of the tracks in another order each time.
+            command = "ffprobe -v error -of json -show_chapters -show_packets -show_data_hash md5"
+            found = json.loads(tool(command, file))
+            fields = ("stream_index", "pts", "dts", "duration", "flags", "data_hash")
+            packets = sorted([str(p.get(field)) for field in fields] for p in found["packets"])
+            return found["chapters"], packets
+
+        self.assertTrue(contents(output) == contents(self.out))
+        output.unlink()
+
     @needs_dvd_tools
     def test_real_dvd(self):
         """Author two NTSC episodes and a play-all, then compare every stream with the disc."""
@@ -288,6 +315,7 @@ class MediaTests(unittest.TestCase):
                 ("S_VOBSUB", "heb"),
             ],
         )
+        self.check_image(dvd, info)
         private = bytes.fromhex(result[4]["properties"]["codec_private_data"])
         self.assertRegex(private, rb"^size: 352x480\npalette: ([0-9a-f]{6}(, |\s*$)){16}")
 

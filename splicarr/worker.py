@@ -84,8 +84,9 @@ def locate(rows, remote, local):
 
 def plan(app, rows, cfg, picks=None, raw=None):
     root = locate(rows, app.endpoint.downloads, cfg.downloads)
-    require(root.suffix.lower() != ".iso", "ISO requires review")
-    discs = discover(root) if root.is_dir() else []
+    image = root.suffix.lower() == ".iso"
+    require(not (image and root.is_symlink()), "linked ISO image")
+    discs = discover(root) if image or root.is_dir() else []
     require(discs or not picks, "disc left the download")
     if not discs:
         return []
@@ -294,7 +295,7 @@ def check_raw(app, job, cfg, rows):
         "the queue shows another state or movie for this download",
     )
     root = locate([raw["row"]], app.endpoint.downloads, cfg.downloads)
-    clip = root / "BDMV" / "STREAM" / (raw["clip"] + ".m2ts")
+    clip = root if root.is_file() else root / "BDMV" / "STREAM" / (raw["clip"] + ".m2ts")
     require(
         clip.is_file() and clip.stat().st_size == raw["file"]["size"],
         "the download no longer holds the stream Radarr imported",
@@ -364,8 +365,10 @@ def process(app, job, rows, cfg, persist, heartbeat):
             # Older jobs may have saved remux or submission fields in the selection.
             job["picks"] = [match(i) for i in job["picks"]]
         items = plan(app, [raw["row"]] if raw else rows, cfg, job.get("picks"), raw)
+        if raw and "picks" not in job and job.pop("confirmed", None) == raw["file"]:
+            job["picks"] = items  # Retry asked first, and this is still the file it named.
         if raw and "picks" not in job:
-            # Nothing gives up a library file until the user has approved this exact plan.
+            # Nothing gives up a library file until the user has agreed to that.
             adopt(job, items, folder)
             for key in ("reason", "since", "errors"):
                 job.pop(key, None)
@@ -386,7 +389,7 @@ def process(app, job, rows, cfg, persist, heartbeat):
             publish(app, job, item, cfg, persist, heartbeat)
             for key in ("reason", "since", "errors"):
                 job.pop(key, None)
-    for key in ("reason", "since", "errors", "replan", "approved", "picks", "choices"):
+    for key in ("reason", "since", "errors", "replan", "approved", "confirmed", "picks", "choices"):
         job.pop(key, None)
     job["status"] = "complete" if job["items"] else "ignored"
     persist()
@@ -419,8 +422,10 @@ def activate(app, job, rows, request):
     for item in pending(job):
         if item.pop("submitting", None):
             item.pop("command", None)
-    for field in ("reason", "since", "errors", "approved"):
+    for field in ("reason", "since", "errors", "approved", "confirmed"):
         job.pop(field, None)
+    if "confirmed" in request:
+        job["confirmed"] = request["confirmed"]
     action = request["action"]
     if action in ("approve", "choose"):
         # A decision belongs to the queue the reviewer saw, even across dry runs.
@@ -491,7 +496,7 @@ def reopen(app, raw, old):
 
 
 def find_raw_imports(app, cfg, file, excluded, jobs):
-    """Radarr can finish a download and import a bare stream from the disc between two polls."""
+    """Radarr can finish a download and import a bare stream or image between two polls."""
     seen = json.loads(file.read_text())
     events = app.api("history/since", date=seen[0])
     events = [e for e in events if [e["date"], e["id"]] > seen]
