@@ -364,8 +364,10 @@ def process(app, job, rows, cfg, persist, heartbeat):
             # Older jobs may have saved remux or submission fields in the selection.
             job["picks"] = [match(i) for i in job["picks"]]
         items = plan(app, [raw["row"]] if raw else rows, cfg, job.get("picks"), raw)
+        if raw and "picks" not in job and job.pop("confirmed", None) == raw["file"]:
+            job["picks"] = items  # Retry asked first, and this is still the file it named.
         if raw and "picks" not in job:
-            # Nothing gives up a library file until the user has approved this exact plan.
+            # Nothing gives up a library file until the user has agreed to that.
             adopt(job, items, folder)
             for key in ("reason", "since", "errors"):
                 job.pop(key, None)
@@ -386,7 +388,7 @@ def process(app, job, rows, cfg, persist, heartbeat):
             publish(app, job, item, cfg, persist, heartbeat)
             for key in ("reason", "since", "errors"):
                 job.pop(key, None)
-    for key in ("reason", "since", "errors", "replan", "approved", "picks", "choices"):
+    for key in ("reason", "since", "errors", "replan", "approved", "confirmed", "picks", "choices"):
         job.pop(key, None)
     job["status"] = "complete" if job["items"] else "ignored"
     persist()
@@ -419,8 +421,10 @@ def activate(app, job, rows, request):
     for item in pending(job):
         if item.pop("submitting", None):
             item.pop("command", None)
-    for field in ("reason", "since", "errors", "approved"):
+    for field in ("reason", "since", "errors", "approved", "confirmed"):
         job.pop(field, None)
+    if "confirmed" in request:
+        job["confirmed"] = request["confirmed"]
     action = request["action"]
     if action in ("approve", "choose"):
         # A decision belongs to the queue the reviewer saw, even across dry runs.

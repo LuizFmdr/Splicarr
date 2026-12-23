@@ -366,6 +366,65 @@ class ReplacementTests(RawImportCase):
         self.held("since this decision")
         self.assertTrue(self.raw.is_file())
 
+    def blocked(self):
+        """A raw import held for a reason that goes away before the next retry."""
+        self.subtitle("Feature (2001) BR-DISK.en.srt")
+        library, self.cfg = self.cfg.library, replace(self.cfg, library=())
+        self.missed()
+        self.held("LIBRARY")
+        self.cfg = replace(self.cfg, library=library)
+
+    def test_confirmed_retry_needs_no_approval(self):
+        self.blocked()
+        self.act("retry", replace=True)
+        self.replaced()
+        self.assertEqual(len(self.posts), 1)
+        self.assertTrue((self.folder / "Feature (2001) Remux-1080p.en.srt").is_file())
+        self.assertNotIn("confirmed", self.job())
+
+    def test_unconfirmed_retry_still_needs_an_approval(self):
+        self.blocked()
+        self.act("retry", replace="yes")
+        self.assertEqual(self.shown()["status"], "planned")
+        self.assertTrue(self.raw.is_file())
+        self.assertFalse(self.posts)
+
+    def test_confirmed_retry_covers_only_the_file_it_named(self):
+        self.blocked()
+        web.act({**self.shown(), "action": "retry", "replace": True})
+        renamed = self.raw.rename(self.folder / "Feature (2001) renamed.m2ts")
+        self.library_file(40, renamed)
+        self.poll()
+        self.assertEqual(self.shown()["status"], "planned")
+        self.assertEqual(self.shown()["replaces"], str(renamed))
+        self.assertFalse(self.posts)
+        self.poll()
+        self.assertEqual(self.shown()["status"], "planned")
+
+    def test_confirmed_retry_does_not_guess_a_playlist(self):
+        self.blocked()
+        make_clip(self.bd, 2)
+        other = make_pl(self.bd, 2, (2, 6000))
+        self.act("retry", replace=True)
+        self.assertEqual(self.shown()["status"], "review")
+        self.assertTrue(self.shown()["choices"])
+        self.assertTrue(self.raw.is_file())
+        self.assertFalse(self.posts)
+        # The old confirmation is used up. A plain retry cannot fall back on it.
+        other.unlink()
+        self.act("retry")
+        self.assertEqual(self.shown()["status"], "planned")
+        self.assertFalse(self.posts)
+
+    def test_confirmed_retry_survives_a_wait(self):
+        self.blocked()
+        with patch.object(worker, "check_release", side_effect=worker.Later("not yet")):
+            self.act("retry", replace=True)
+        self.assertEqual(self.job()["status"], "active")
+        self.assertTrue(self.raw.is_file())
+        self.poll()
+        self.replaced()
+
     def test_undo_keeps_the_raw_import(self):
         self.missed()
         web.act({**self.shown(), "action": "approve"})
