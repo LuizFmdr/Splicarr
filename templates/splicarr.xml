@@ -8,8 +8,8 @@
   <TemplateURL>https://raw.githubusercontent.com/LuizFmdr/Splicarr/main/templates/splicarr.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/LuizFmdr/Splicarr/main/icon.png</Icon>
   <Beta>true</Beta>
-  <Overview>Turn unencrypted Blu-ray and DVD folders from completed Sonarr or Radarr queues into MKVs without quality loss. Starts in dry run and imports nothing until you turn that off. Sign in as admin with the password you set here, then add Sonarr or Radarr under Settings / Connect. Use on a trusted network behind HTTPS.</Overview>
-  <Requires>Sonarr or Radarr, with the shared staging folder mounted in the same app. Intact Blu-ray or DVD folders without copy protection. Splicarr does not decrypt discs.</Requires>
+  <Overview>Turn unencrypted Blu-ray and DVD folders and DVD ISO images from completed Sonarr or Radarr queues into MKVs without quality loss. Starts in dry run and imports nothing until you turn that off. Sign in as admin with the password you set here, then add Sonarr or Radarr under Settings / Connect. Use on a trusted network behind HTTPS.</Overview>
+  <Requires>Sonarr or Radarr, with the shared staging folder mounted in the same app. Intact Blu-ray or DVD folders or DVD ISO images without copy protection. Splicarr does not decrypt discs.</Requires>
   <Category>MediaApp:Video Tools:Utilities</Category>
   <WebUI>http://[IP]:[PORT:8790]/</WebUI>
   <Network>bridge</Network>

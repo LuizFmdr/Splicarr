@@ -388,7 +388,7 @@ const span = (s) =>
 function note(j) {
   if (j.status === "waiting" && !j.reason) return "Download complete, not checked for a disc yet";
   if (j.status === "planned" && j.replaces)
-    return "Radarr imported the raw disc stream. Approve to replace it with an MKV";
+    return "Radarr imported the raw disc. Approve to replace it with an MKV";
   if (!j.disc) return "";
   return (
     (j.size ? bytes(j.size) + " · " : "") +
