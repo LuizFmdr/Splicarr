@@ -270,6 +270,7 @@ class MediaTests(unittest.TestCase):
         source = dvd / "title-01"
         _, info, height = media.inspect(source, Mock())
         self.assertEqual(height, 480)
+        self.assertFalse(disc.read_title(source).pal)
         self.assertEqual(sum(c["num_entries"] for c in info["chapters"]), 6)
         before = set(self.root.iterdir())
         self.assertEqual(media.convert(source, self.out, info, Mock()), [])
@@ -370,6 +371,7 @@ class MediaTests(unittest.TestCase):
         source = self.author("PAL", f'<vob file="{plain}" chapters="0,0:30"/>')
         _, info, height = media.inspect(source, Mock())
         self.assertEqual(height, 576)
+        self.assertTrue(disc.read_title(source).pal)
         media.convert(source, self.out, info, Mock())
         times = self.picture_times()
         self.assertAlmostEqual(times[0], 0.165, delta=0.02)
