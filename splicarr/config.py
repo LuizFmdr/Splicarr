@@ -30,6 +30,7 @@ class Settings:
     grace_seconds: int
     reserve: int
     library: tuple[Path, ...]
+    replace_raw: bool
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,7 @@ def options(prefs):
         "POLL_SECONDS": "90",
         "GRACE_SECONDS": "120",
         "RESERVE_GIB": "20",
+        "REPLACE_RAW": "false",
     }
     for name in APPS:
         defaults.update(
@@ -116,9 +118,9 @@ def settings(prefs=None, *, allow_empty=False):
     if prefs is None:
         prefs = read_preferences()
     values = options(prefs)
-    mode = values["DRY_RUN"].lower()
-    if mode not in ("true", "false"):
-        raise ValueError("DRY_RUN must be true or false")
+    for key in ("DRY_RUN", "REPLACE_RAW"):
+        if values[key].lower() not in ("true", "false"):
+            raise ValueError(f"{key} must be true or false")
     downloads = path("DOWNLOADS", "/downloads")
     stage = path("STAGE", "/stage")
     state = path("STATE", "/state")
@@ -167,9 +169,10 @@ def settings(prefs=None, *, allow_empty=False):
         downloads,
         stage,
         state,
-        mode == "true",
+        values["DRY_RUN"].lower() == "true",
         number("POLL_SECONDS", 90, 10, values),
         number("GRACE_SECONDS", 120, values=values),
         number("RESERVE_GIB", 20, values=values) * 1024**3,
         tuple(Path(part) for part in os.getenv("LIBRARY", "/library").split(":") if part),
+        values["REPLACE_RAW"].lower() == "true",
     )

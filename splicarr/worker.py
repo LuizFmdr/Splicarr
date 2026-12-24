@@ -365,8 +365,13 @@ def process(app, job, rows, cfg, persist, heartbeat):
             # Older jobs may have saved remux or submission fields in the selection.
             job["picks"] = [match(i) for i in job["picks"]]
         items = plan(app, [raw["row"]] if raw else rows, cfg, job.get("picks"), raw)
-        if raw and "picks" not in job and job.pop("confirmed", None) == raw["file"]:
-            job["picks"] = items  # Retry asked first, and this is still the file it named.
+        if (
+            raw
+            and "picks" not in job
+            # Retry asked first, and this is still the file it named.
+            and (job.pop("confirmed", None) == raw["file"] or cfg.replace_raw)
+        ):
+            job.update(picks=items, replan=True)
         if raw and "picks" not in job:
             # Nothing gives up a library file until the user has agreed to that.
             adopt(job, items, folder)

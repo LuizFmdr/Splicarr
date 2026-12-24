@@ -615,6 +615,70 @@ class ReplacementTests(RawImportCase):
         self.act("retry")
         self.held("no longer holds the stream")
 
+    def test_automatic_replacement_of_a_raw_image(self):
+        self.cfg = replace(self.cfg, replace_raw=True)
+        self.image([(0, 6000)], [(1, 600)])
+        self.replaced()
+        self.assertEqual(self.convert.call_args.args[0], self.clip / "VIDEO_TS" / "title-01")
+
+
+class AutomaticTests(RawImportCase):
+    """REPLACE_RAW answers only the question that Approve asks. Every check still applies."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = replace(self.cfg, replace_raw=True)
+
+    def test_clear_match_needs_no_approval(self):
+        self.subtitle("Feature (2001) BR-DISK.en.srt")
+        self.missed()
+        self.replaced()
+        self.assertEqual(len(self.posts), 1)
+        self.assertTrue((self.folder / "Feature (2001) Remux-1080p.en.srt").is_file())
+        self.poll()
+        self.assertEqual(len(self.posts), 1)
+
+    def test_unclear_match_still_needs_a_choice(self):
+        make_pl(self.bd, 2, (1, 5999))
+        self.missed()
+        self.held("distinct cuts")
+        self.assertTrue(self.shown()["choices"])
+        self.assertTrue(self.raw.is_file())
+
+    def test_library_file_changed_during_the_remux(self):
+        def convert(*args):
+            self.raw.unlink()
+            self.mkv.write_bytes(b"better release")
+            self.library_file(42, self.mkv)
+            return self.write_video(*args)
+
+        self.convert.side_effect = convert
+        self.missed()
+        self.held("library file changed")
+        self.assertEqual(self.mkv.read_bytes(), b"better release")
+
+    def test_entries_that_wait_for_approval_keep_waiting(self):
+        self.cfg = replace(self.cfg, replace_raw=False)
+        self.missed()
+        self.cfg = replace(self.cfg, replace_raw=True)
+        self.poll()
+        self.assertEqual(self.shown()["status"], "planned")
+        self.assertFalse(self.posts)
+        self.act("approve")
+        self.replaced()
+
+    def test_import_during_the_remux_reuses_the_mkv(self):
+        def convert(*args):
+            self.import_raw()
+            return self.write_video(*args)
+
+        self.convert.side_effect = convert
+        self.start()
+        self.held("appeared during remux")
+        self.poll()
+        self.replaced()
+        self.convert.assert_called_once()
+
 
 class ChangeTests(RawImportCase):
     def upgrade(self, *_):
@@ -737,6 +801,13 @@ class ChangeTests(RawImportCase):
         self.poll()
         self.assertEqual(self.job()["status"], "planned")
         self.assertEqual([i["target"] for i in self.job()["items"]], [1, 2])
+
+    def test_automatic_replacement_after_a_match_to_another_movie(self):
+        self.cfg = replace(self.cfg, reserve=10**20, replace_raw=True)
+        self.start()
+        self.matched_to_another_movie()
+        self.assertIn("space", self.job()["reason"])
+        self.assertEqual([i["name"] for i in self.shown()["items"]], ["Correct (2001)"])
 
     def test_reassigned_title(self):
         self.missed()

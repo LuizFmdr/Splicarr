@@ -873,9 +873,62 @@ function connect(app) {
   };
   if ($("#remove"))
     $("#remove").onclick = (e) => {
-      if (confirm("Remove this connection and its saved key? Job records are retained."))
+      if (
+        confirm(
+          "Remove this connection and its saved key? Job records are retained." +
+            (data.polls[app]?.holding
+              ? " " +
+                cap(app) +
+                " keeps leaving disc folders in its queue. To change that, cancel and use Stop Holding first."
+              : ""),
+        )
+      )
         commit({ [url]: "" }, e.currentTarget);
     };
+}
+function holds() {
+  const listed = apps.filter((app) => data.polls[app]?.holding != null);
+  if (!listed.length) return "";
+  return (
+    "<fieldset><legend>Disc folders</legend><p>Sonarr and Radarr can import a raw stream from a disc before Splicarr gets to it. When an app holds disc folders, they wait in its queue for Splicarr. Other downloads import as usual. ISO images are not held." +
+    (dry() ? " While Dry Run is on, nothing imports held discs." : "") +
+    "</p><dl>" +
+    listed
+      .map((app) => {
+        const on = data.polls[app].holding;
+        return (
+          "<dt>" +
+          cap(app) +
+          '</dt><dd><span class="' +
+          (on ? "good" : "muted") +
+          '">' +
+          (on ? "Held for Splicarr" : "Not held") +
+          '</span> <button class="btn" data-hold="' +
+          app +
+          '" aria-label="' +
+          (on ? "Stop holding" : "Hold") +
+          " disc folders in " +
+          cap(app) +
+          '">' +
+          (on ? "Stop Holding" : "Hold Discs") +
+          "</button></dd>"
+        );
+      })
+      .join("") +
+    "</dl></fieldset>"
+  );
+}
+async function hold(button) {
+  const app = button.dataset.hold;
+  button.disabled = true;
+  try {
+    const r = await api("hold", { app, hold: !data.polls[app].holding });
+    await reload();
+    message(r.message);
+  } catch (e) {
+    button.disabled = false;
+    message(e.message, true);
+  }
 }
 function settings() {
   tools.innerHTML =
@@ -921,8 +974,10 @@ function settings() {
           );
         })
         .join("") +
-      "</div>";
+      "</div>" +
+      holds();
     content.querySelectorAll(".card").forEach((el) => (el.onclick = () => connect(el.dataset.app)));
+    content.querySelectorAll("[data-hold]").forEach((el) => (el.onclick = () => hold(el)));
     return;
   }
   tools.insertAdjacentHTML(
@@ -935,6 +990,12 @@ function settings() {
       "DRY_RUN",
       "Dry Run",
       "Preview matches without creating MKVs or importing. Changes apply after the current poll finishes.",
+      "checkbox",
+    ) +
+    field(
+      "REPLACE_RAW",
+      "Replace Raw Imports",
+      "When Radarr has imported a raw disc by itself, replace that file with the MKV without asking. Only a clear match goes ahead. Radarr moves the raw file to its recycle bin, or deletes it if there is none. Entries that already wait for approval keep waiting.",
       "checkbox",
     ) +
     field(
