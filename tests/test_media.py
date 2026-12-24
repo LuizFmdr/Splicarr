@@ -228,7 +228,7 @@ class MediaTests(unittest.TestCase):
                 self.subTest(name=name),
                 patch.object(media, "check_source", return_value=100),
                 patch.object(media, "identify", side_effect=infos),
-                patch.object(media, "video_setup", return_value={"same"}),
+                patch.object(media, "clip_setups", return_value={"same"}),
             ):
                 if name != "same":
                     with self.assertRaisesRegex(Review, "tracks of the discs differ"):
@@ -272,10 +272,29 @@ class MediaTests(unittest.TestCase):
                     {"name": "other", "seconds": 61, "settings": "ref=3:cabac=1"},
                 ),
             )
+        # A playlist can go on with a clip whose tracks have other languages or speakers.
+        self.assertEqual(len(media.clip_setups(first, Mock())), 1)
+        folder = first.parents[1]
+        original, clip = folder / "STREAM/00001.m2ts", folder / "STREAM/00002.m2ts"
+        make_pl(folder, 2, (1, 62), (2, 62))
+        command = f"ffmpeg -y -v error -i {original} -t 5 -map 0 -c copy"
+        for change in (
+            "-metadata:s:a:1 language=eng",
+            "-c:a:1 ac3 -ac 3 -channel_layout:a:1 2.1",
+            "-c:a:1 ac3 -ac 3 -channel_layout:a:1 3.0",
+        ):
+            tool(f"{command} {change} -f mpegts -mpegts_m2ts_mode 1", clip)
+            setups = media.clip_setups(folder / "PLAYLIST/00002.mpls", Mock())
+            self.assertEqual(len(setups), 2, change)
+            kinds = json.loads(max(setups, key=lambda s: "2.1" in s or "3.0" in s))[1]
+            if "-ac" in change:
+                self.assertIn(change[-3:], [s.get("channel_layout") for s in kinds])
+        clip.unlink()
+        (folder / "PLAYLIST/00002.mpls").unlink()
         with self.assertRaisesRegex(Review, "tracks of the discs differ"):
             media.inspect(first, Mock(), [swapped])
         # mkvmerge joins these without a warning, and the second part does not decode.
-        with self.assertRaisesRegex(Review, "video settings of the discs differ"):
+        with self.assertRaisesRegex(Review, "tracks or video settings"):
             media.inspect(first, Mock(), [other])
 
         size, info, _ = media.inspect(first, Mock(), [second])

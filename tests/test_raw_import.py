@@ -349,7 +349,9 @@ class ReplacementTests(RawImportCase):
         self.assertEqual(self.clip.read_bytes(), bytes(192))
         self.assertEqual(other.read_bytes(), b"other")
 
-    def split(self, folder="Feature", names=("FEATURE D1", "FEATURE D2"), lengths=(3100, 2900)):
+    def split(
+        self, folder="Feature", names=("FEATURE D1", "FEATURE D2"), lengths=(3100, 2900), queue=()
+    ):
         """Two discs with half of the film each. Radarr takes the stream of the first one."""
         shutil.rmtree(self.bd)
         found = []
@@ -362,6 +364,7 @@ class ReplacementTests(RawImportCase):
         event = self.import_raw()
         path = Path("/incoming") / self.clip.relative_to(self.cfg.downloads)
         event["data"]["droppedPath"] = str(path)
+        self.rows.extend(queue)
         self.poll()
         return found
 
@@ -395,10 +398,42 @@ class ReplacementTests(RawImportCase):
                 self.bd.mkdir(parents=True)
                 self.history.clear()
 
+    def test_half_whose_other_disc_is_a_separate_download(self):
+        other = dict(self.row, downloadId="2", movieId=2, sizeleft=1, status="downloading")
+        self.split(queue=[dict(other, outputPath="/incoming/Feature/FEATURE D2")])
+        self.held("0 distinct cuts")
+
+    def test_half_from_a_download_that_the_queue_still_lists(self):
+        self.split(queue=[dict(self.row, trackedDownloadState="imported")])
+        self.assertEqual(self.job()["status"], "planned")
+        self.assertEqual(len(self.job()["items"][0]["parts"]), 2)
+
     def test_whole_film_next_to_a_bonus_disc_matches_as_before(self):
-        film, _ = self.split(lengths=(6000, 1800))
+        with patch.object(worker, "rest_of_release", side_effect=AssertionError):
+            film, _ = self.split(lengths=(6000, 1800))
         self.assertEqual(self.job()["status"], "planned")
         self.assertEqual(self.job()["items"][0]["playlist"], str(film))
+
+    def test_playlist_chosen_from_the_other_disc(self):
+        _, film = self.split(lengths=(5000, 6000))
+        self.held("multiple movie discs")
+        self.act("choose", picks={self.shown()["choices"]["names"][0]: str(film)})
+        self.replaced()
+        self.assertEqual(self.convert.call_args.args[0], film)
+
+    def test_half_next_to_an_incomplete_disc(self):
+        with patch.object(worker, "discover", self.incomplete_second_disc(worker.discover)):
+            self.split()
+        self.held("0 distinct cuts")
+        self.assertTrue(self.shown()["choices"])
+
+    def incomplete_second_disc(self, discover):
+        def look(root):
+            if root.name == "FEATURE D2":
+                (root / "BDMV" / "index.bdmv").unlink(missing_ok=True)
+            return discover(root)
+
+        return look
 
     def test_approval_given_in_a_dry_run_waits_for_live_mode(self):
         self.missed()

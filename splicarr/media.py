@@ -252,17 +252,17 @@ def layout(info):
     ]
 
 
-def video_setup(playlist, heartbeat):
-    """Return the decoder settings of every clip. An MKV keeps only those of the first one."""
-    command = ["ffprobe", "-v", "error", "-of", "json", "-select_streams", "v:0"]
-    command += ["-show_data_hash", "md5", "-show_entries"]
-    command += ["stream=codec_name,r_frame_rate,field_order,extradata_hash"]
+def clip_setups(playlist, heartbeat):
+    """Describe the tracks and decoder settings of every clip. An MKV keeps those of the first."""
+    command = ["ffprobe", "-v", "error", "-of", "json", "-show_data_hash", "md5"]
+    command += ["-show_entries", "stream=codec_name,codec_type,channel_layout,extradata_hash"]
     found = set()
     for clip in {clip for clip, _, _ in parse(playlist)}:
         file = playlist.parents[1] / "STREAM" / (clip + ".m2ts")
         streams = json.loads(run([*command, str(file)], heartbeat, 240))["streams"]
-        require(streams and streams[0].get("extradata_hash"), "could not read the video settings")
-        found.add(json.dumps(streams[0], sort_keys=True))
+        video = [s for s in streams if s["codec_type"] == "video"]
+        require(video and "extradata_hash" in video[0], "could not read the video settings")
+        found.add(json.dumps([layout(identify(file, heartbeat)), streams], sort_keys=True))
     return found
 
 
@@ -290,8 +290,8 @@ def inspect(playlist, heartbeat, more=()):
         others = [inspect(part, heartbeat) for part in more]
         same = all(layout(other) == layout(info) for _, other, _ in others)
         require(same, "the tracks of the discs differ")
-        setups = set().union(*(video_setup(part, heartbeat) for part in (playlist, *more)))
-        require(len(setups) == 1, "the video settings of the discs differ")
+        setups = set().union(*(clip_setups(part, heartbeat) for part in (playlist, *more)))
+        require(len(setups) == 1, "the tracks or video settings of the clips differ")
         size += sum(part for part, _, _ in others)
         info["chapters"] = [
             {"num_entries": sum(ch["num_entries"] for ch in part.get("chapters", []))}

@@ -230,7 +230,7 @@ function picker(j) {
   return (
     '<div class="detail"><strong>Choose playlists</strong><p>Compare the lengths with your disc. Titles left empty are not imported.' +
     (fields.length > names.length
-      ? " If the film is split across discs, choose its parts in the order they play. Otherwise choose only one playlist."
+      ? " If the film is split across discs, choose its parts in the order they play. One playlist alone is imported as the whole film."
       : "") +
     "</p></div>" +
     fields

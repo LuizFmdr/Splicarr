@@ -153,11 +153,11 @@ class SplitMovieTests(unittest.TestCase):
             self.match(**options)
 
     def test_parts_are_joined_in_the_order_of_the_disc_numbers(self):
-        self.disc("B OPERA D1", 510, 5705, 360)
-        self.disc("A OPERA D2", 55, 5335)
-        self.assertEqual(
-            self.match(), [f"{d}/BDMV/PLAYLIST/00002.mpls" for d in ("B OPERA D1", "A OPERA D2")]
-        )
+        # In the order of their paths, the second disc comes first.
+        self.disc("OPERA_D1", 510, 5705, 360)
+        self.disc("OPERA D2", 55, 5335)
+        names = [f"{name}/BDMV/PLAYLIST/00002.mpls" for name in ("OPERA_D1", "OPERA D2")]
+        self.assertEqual(self.match(), names)
         self.disc("OPERA D3", 5400)
         self.assertEqual(len(self.match(runtime=274)), 3)
 
@@ -204,6 +204,7 @@ class SplitMovieTests(unittest.TestCase):
             ("D1", "D3", "duplicate or missing"),
             ("D2", "D3", "duplicate or missing"),
             ("OPERA D1", "BONUS D1", "duplicate or missing"),
+            ("OPERA Disc 1 of 3", "OPERA Disc 2 of 3", "duplicate or missing"),
             ("D1", "ACT TWO", "missing or conflicting"),
             ("D1", "D2 DISC 3", "missing or conflicting"),
         ):
@@ -212,6 +213,22 @@ class SplitMovieTests(unittest.TestCase):
                 self.disc(first, 5705)
                 self.disc(second, 5335)
                 self.held(reason)
+
+    def test_names_that_tell_discs_apart(self):
+        for first, second in (
+            ("OPERA D1", "BONUS D2"),
+            ("Film A (2000) D1", "Film B (2003) D2"),
+            ("OPERA Theatrical Cut D1", "OPERA Extended Cut D2"),
+        ):
+            with self.subTest(first=first, second=second):
+                shutil.rmtree(self.root, ignore_errors=True)
+                self.disc(first, 5705)
+                self.disc(second, 5335)
+                self.held("names differ")
+        shutil.rmtree(self.root)
+        self.disc("Disc 1 of 2", 5705)
+        self.disc("Disc 2 of 2", 5335)
+        self.assertEqual(len(self.match()), 2)
 
     def test_no_runtime(self):
         self.disc("D1", 5705)

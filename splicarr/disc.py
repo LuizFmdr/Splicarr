@@ -443,12 +443,18 @@ def split_movie(discs, runtime, root):
         found[disc] = sorted(((length(i), p) for i, p in titles(disc).items()), reverse=True)
         whole = any(fits(seconds, runtime) for seconds, _ in found[disc])
         require(not whole, "multiple movie discs")
-    order = {}
+    order, names = {}, set()
     for disc in discs:
-        numbers = disc_numbers(str(disc.relative_to(root).parent))
+        label = str(disc.relative_to(root).parent)
+        numbers = disc_numbers(label)
         require(len(numbers) == 1, "missing or conflicting disc number")
         order[numbers.pop()] = disc
+        names.add(without_number(label))
+        totals = re.findall(r"(?i)\d[ ._-]*of[ ._-]*0*(\d{1,2})(?!\d)", label)
+        require(set(map(int, totals)) <= {len(discs)}, "duplicate or missing disc number")
     require(sorted(order) == list(range(1, len(discs) + 1)), "duplicate or missing disc number")
+    # Other words can name a bonus disc, another version or another film.
+    require(len(names) == 1, "the disc names differ in more than the number")
     cuts = [found[order[n]] for n in sorted(order)]
     total = sum(disc[0][0] for disc in cuts)
     require(fits(total, runtime), "the longest cuts of the discs do not add up to the runtime")
@@ -465,18 +471,20 @@ def disc_numbers(label):
     return set(map(int, DISC_NUMBER.findall(label)))
 
 
+def without_number(label):
+    return DISC_NUMBER.sub(" ", label).casefold()
+
+
 def other_discs(folder):
     """Find the discs next to this one whose names differ from it only in the disc number."""
-
-    def title(path):
-        return disc_numbers(path.name) and DISC_NUMBER.sub(" ", path.name).casefold()
-
+    if not disc_numbers(folder.name):
+        return []
     return sorted(
-        other / "BDMV"
+        other
         for other in folder.parent.iterdir()
         if other != folder
-        and title(other)
-        and title(other) == title(folder)
+        and disc_numbers(other.name)
+        and without_number(other.name) == without_number(folder.name)
         and (other / "BDMV").is_dir()
     )
 

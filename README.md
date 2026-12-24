@@ -27,14 +27,14 @@ cd Splicarr
 
 Splicarr joins a film that continues on the next Blu-ray into one MKV, in the order of the disc numbers. It does this by itself only when all of these are true:
 
-- The folders inside the download number every disc once, starting at 1 without a gap, for example `Film D1` and `Film D2`.
+- The folders inside the download number every disc once, starting at 1 without a gap, for example `Film D1` and `Film D2`. Their names differ only in that number. If they state a total, as in `Disc 1 of 2`, it has to match.
 - No disc has a cut that matches the listed runtime by itself.
 - The longest cuts of all discs, one per disc, add up to the listed runtime within the limits above. No other combination of cuts does.
 - Each part is at least two thirds as long as an equal share of the film. With two discs, that is a third of the film.
 
-Everything else goes to review, such as a film with a bonus disc, two versions of a film, a box set, a split film with an extra bonus disc, or missing disc numbers. Use **Choose** there to pick one playlist, or one per disc in the order they play.
+Everything else goes to review, such as a film with a bonus disc, two versions of a film, a box set, a split film with an extra bonus disc, or missing disc numbers. Use **Choose** there to pick one playlist, or one per disc in the order they play. A single playlist is imported as the whole film, whatever its length.
 
-Before joining, Splicarr compares the tracks of all parts in their order (format, language, channels, sample rate and picture size) and the video settings of every clip. If anything differs, the release goes to review, also after a choice, because the joined file could change language or stop playing at the disc change. The finished MKV also needs the chapters of each disc in the right place and no gap of a second or more in picture or sound where two discs meet.
+Before joining, Splicarr compares the tracks of every clip in their order (format, language, speaker layout, sample rate and picture size) and the video settings. If anything differs, the release goes to review, also after a choice, because the joined file could change language or stop playing at the disc change. The finished MKV also needs the chapters of each disc in the right place and no gap of a second or more in picture or sound where two discs meet.
 
 Split films on DVD are not supported and go to review.
 
@@ -194,7 +194,7 @@ Radarr can finish a download and import it on its own before Splicarr's next pol
 
 - The import must come from a `BDMV/STREAM` folder inside the mapped downloads path, have a download ID and still be the movie's library file. Imports from before the first live poll and downloads excluded by it are left out. A file that was upgraded in the meantime needs no review.
 - **Needs approval** means that one playlist matches the movie and contains the imported stream. **Approve** starts the remux. If the match is unclear, **Choose** a playlist. Until then nothing changes.
-- Radarr can take one half of a [film split across discs](#films-split-across-discs). Splicarr then also looks at the folders next to that disc whose names differ only in the disc number, and plans the whole film. Folders directly in the downloads path are separate downloads and are not combined.
+- Radarr can take one half of a [film split across discs](#films-split-across-discs). Splicarr then also looks at the folders next to that disc whose names differ only in the disc number, and plans the whole film. Folders directly in the downloads path and folders that Radarr's queue lists as separate downloads are not combined.
 - With **Settings → General → Replace Raw Imports** a clear match does not wait for an approval. All checks below still apply, and an unclear match still needs a choice. Entries that already wait for approval keep waiting.
 - If something is missing, the entry shows the reason. **Retry** asks you to confirm the replacement and checks again. If one playlist matches, the remux starts without a separate approval. The confirmation covers only the library file it names. If that file has changed, the entry needs approval again.
 - Before the remux and again before the import, Splicarr compares the download, the size of the stream, the playlist, the movie and the library file with what you approved. If the library file has changed, it stays in place and the entry says so. The MKV has to pass the usual checks for tracks, languages, chapters and duration first.

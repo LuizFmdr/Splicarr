@@ -91,17 +91,19 @@ def plan(app, rows, cfg, picks=None, raw=None):
     require(discs or not picks, "disc left the download")
     if not discs:
         return []
-    others = []
-    if raw and not image and root.parent != cfg.downloads:
-        # Radarr's history names only the disc it imported from, not the whole release.
-        others = [d for folder in other_discs(root) for d in discover(folder.parent)]
     try:
         items = app.plan(rows, discs, root, picks, raw)
     except Review:
+        others = rest_of_release(app, raw, root, cfg) if raw and not image else []
         if not others:
             raise
-        items = app.plan(rows, discs + others, root.parent, picks, raw)
-    offered = {path for disc in discs + others for path in playlists(disc)}
+        discs += others
+        items = app.plan(rows, discs, root.parent, picks, raw)
+    else:
+        chosen = [Path(part["playlist"]) for item in items for part in parts(item)]
+        if raw and not all(path.is_relative_to(root) for path in chosen):
+            discs += rest_of_release(app, raw, root, cfg)
+    offered = {path for disc in discs for path in playlists(disc)}
     for part in (part for item in items for part in parts(item)):
         path = Path(part["playlist"])
         if path not in offered:
@@ -113,6 +115,27 @@ def plan(app, rows, cfg, picks=None, raw=None):
         check_source(path, cuts)
         part["cut"] = cut
     return items
+
+
+def rest_of_release(app, raw, root, cfg):
+    """Find the other discs of a raw import. Radarr's history names only the one it took."""
+    if root.parent == cfg.downloads:
+        return []
+    disc = Path(raw["row"]["outputPath"])
+    queued = [row.get("outputPath") or "/" for rows in app.queue().values() for row in rows]
+    # A download that holds only one of two discs shows that they do not belong together.
+    folders = [
+        folder
+        for folder in other_discs(root)
+        if all(
+            disc.is_relative_to(path) == disc.with_name(folder.name).is_relative_to(path)
+            for path in queued
+        )
+    ]
+    try:
+        return [found for folder in folders for found in discover(folder)]
+    except Review:
+        return []  # The disc that Radarr took can still be handled without them.
 
 
 def parts(item):
