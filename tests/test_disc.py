@@ -247,6 +247,7 @@ class DvdTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve() / "download"
         self.dvd = self.root / "Title_S2_D1" / "VIDEO_TS"
+        self.bd = self.root / "Title_S2_D1" / "BDMV"
 
     def patch(self, name, offset, value):
         data = bytearray((self.dvd / name).read_bytes())
@@ -279,6 +280,46 @@ class DvdTests(unittest.TestCase):
             [(Path(c["playlist"]).name, c["seconds"], c["clips"]) for c in found],
             [("title-01", 5900, 2), ("title-02", 90, 1)],
         )
+
+    def test_pal_film_at_25_frames_per_second(self):
+        def match(*seconds, runtime=100):
+            make_dvd(self.dvd, *([(n, s)] for n, s in enumerate(seconds)))
+            return disc.movie(self.dvd, runtime).name
+
+        # A film of 100 minutes lasts 5754 seconds on a PAL DVD, one of 120 minutes 6905.
+        self.assertEqual(match(5754, 1200), "title-01")
+        self.assertEqual(match(6905, runtime=120), "title-01")
+        # It can be three minutes shorter than listed, which is 173 seconds at this speed.
+        self.assertEqual(match(5588), "title-01")
+        with self.assertRaisesRegex(disc.Review, "0 distinct cuts"):
+            match(5587)
+        # Some films are not sped up. The limit for a longer cut stays as it is.
+        self.assertEqual(match(6000), "title-01")
+        self.assertEqual(match(6240), "title-01")
+        with self.assertRaisesRegex(disc.Review, "0 distinct cuts"):
+            match(6241)
+        # An extended cut at PAL speed can be closer to the listed runtime than the right one.
+        with self.assertRaisesRegex(disc.Review, "2 distinct cuts"):
+            match(5950, 5754)
+        found = disc.choices([{"name": "Film"}], [self.dvd], 100)["playlists"]
+        self.assertEqual([c["seconds"] for c in found], [5754, 5950])
+        with self.assertRaisesRegex(disc.Review, "2 distinct cuts"):
+            match(6000, 5700)
+        self.assertEqual(match(6500, 5754), "title-02")
+
+    def test_only_pal_dvds_can_be_sped_up(self):
+        make_dvd(self.dvd, [(0, 5700)])
+        self.assertEqual(disc.movie(self.dvd, 100), self.dvd / "title-01")
+        make_dvd(self.dvd, [(0, 5700)], ntsc=True)
+        with self.assertRaisesRegex(disc.Review, "0 distinct cuts"):
+            disc.movie(self.dvd, 100)
+        make_dvd(self.dvd, [(0, 5700)], [(1, 5950)], ntsc=True)
+        self.assertEqual(disc.movie(self.dvd, 100), self.dvd / "title-02")
+        make_pl(self.bd, 1, (1, 5700))
+        with self.assertRaisesRegex(disc.Review, "0 distinct cuts"):
+            disc.movie(self.bd, 100)
+        film = make_pl(self.bd, 2, (2, 5950))
+        self.assertEqual(disc.movie(self.bd, 100), film)
 
     def test_ntsc_time_runs_slower_than_the_clock(self):
         make_dvd(self.dvd, [(0, 3600)], ntsc=True)
@@ -467,6 +508,20 @@ class ImageTests(unittest.TestCase):
         self.assertEqual((read(0, 9), size), (data, len(data)))
         with self.assertRaisesRegex(disc.Review, "incomplete title set"):
             read(8, 2)
+
+    def test_pal_film_in_an_image(self):
+        film = self.image / "VIDEO_TS" / "title-01"
+        make_dvd(self.dvd, [(0, 5700)])
+        make_iso(self.image, self.dvd)
+        self.assertEqual(disc.movie(film.parent, 100), film)
+        make_dvd(self.dvd, [(0, 5700)], [(1, 5950)])
+        make_iso(self.image, self.dvd)
+        with self.assertRaisesRegex(disc.Review, "2 distinct cuts"):
+            disc.movie(film.parent, 100)
+        make_dvd(self.dvd, [(0, 5700)], ntsc=True)
+        make_iso(self.image, self.dvd)
+        with self.assertRaisesRegex(disc.Review, "0 distinct cuts"):
+            disc.movie(film.parent, 100)
 
     def test_the_folder_extracted_from_an_image_is_the_same_disc(self):
         make_dvd(self.dvd, [(0, 6000)])
@@ -658,6 +713,7 @@ def make_dvd(folder, *titles, ntsc=False):
     ifo[:12] = b"DVDVIDEO-VTS"
     put(ifo, 0xC8, 1, 4)
     put(ifo, 0xCC, 2, 4)
+    put(ifo, 0x200, 0x40 if ntsc else 0x50, 1)
     marks = 8 + 4 * len(titles)
     for n, cells in enumerate(titles):
         entry = 2048 + 8 + 12 * n
