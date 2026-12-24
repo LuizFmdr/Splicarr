@@ -349,6 +349,92 @@ class ReplacementTests(RawImportCase):
         self.assertEqual(self.clip.read_bytes(), bytes(192))
         self.assertEqual(other.read_bytes(), b"other")
 
+    def split(
+        self, folder="Feature", names=("FEATURE D1", "FEATURE D2"), lengths=(3100, 2900), queue=()
+    ):
+        """Two discs with half of the film each. Radarr takes the stream of the first one."""
+        shutil.rmtree(self.bd)
+        found = []
+        for name, seconds in zip(names, lengths, strict=True):
+            bd = self.cfg.downloads / folder / name / "BDMV"
+            found.append(make_pl(bd, 1, (1, seconds)))
+            make_clip(bd, 1)
+        self.pl, self.clip = found[0], found[0].parents[1] / "STREAM/00001.m2ts"
+        self.poll()
+        event = self.import_raw()
+        path = Path("/incoming") / self.clip.relative_to(self.cfg.downloads)
+        event["data"]["droppedPath"] = str(path)
+        self.rows.extend(queue)
+        self.poll()
+        return found
+
+    def test_raw_import_of_one_half_is_replaced_by_the_whole_film(self):
+        halves = self.split()
+        self.assertEqual(self.job()["status"], "planned")
+        (item,) = self.job()["items"]
+        self.assertEqual([p["playlist"] for p in item["parts"]], list(map(str, halves)))
+        self.assertFalse(self.posts)
+        self.act("approve")
+        self.replaced()
+        self.assertEqual(self.convert.call_args.args[-1], halves[1:])
+
+    def test_half_whose_other_disc_is_not_part_of_the_release(self):
+        for folder, names in (
+            ("Feature", ("FEATURE D1", "OTHER D2")),
+            ("Feature", ("FEATURE", "FEATURE D2")),
+            # Folders right in the downloads path are separate downloads.
+            (".", ("FEATURE D1", "FEATURE D2")),
+        ):
+            with self.subTest(folder=folder, names=names):
+                self.split(folder, names)
+                self.held("0 distinct cuts")
+                (name,) = self.shown()["choices"]["names"]
+                self.assertEqual(name, "Feature (2001)")
+                self.assertEqual(len(self.shown()["choices"]["playlists"]), 1)
+                for name in names:
+                    shutil.rmtree(self.cfg.downloads / folder / name)
+                for file in self.cfg.state.iterdir():
+                    file.unlink()
+                self.bd.mkdir(parents=True)
+                self.history.clear()
+
+    def test_half_whose_other_disc_is_a_separate_download(self):
+        other = dict(self.row, downloadId="2", movieId=2, sizeleft=1, status="downloading")
+        self.split(queue=[dict(other, outputPath="/incoming/Feature/FEATURE D2")])
+        self.held("0 distinct cuts")
+
+    def test_half_from_a_download_that_the_queue_still_lists(self):
+        self.split(queue=[dict(self.row, trackedDownloadState="imported")])
+        self.assertEqual(self.job()["status"], "planned")
+        self.assertEqual(len(self.job()["items"][0]["parts"]), 2)
+
+    def test_whole_film_next_to_a_bonus_disc_matches_as_before(self):
+        with patch.object(worker, "rest_of_release", side_effect=AssertionError):
+            film, _ = self.split(lengths=(6000, 1800))
+        self.assertEqual(self.job()["status"], "planned")
+        self.assertEqual(self.job()["items"][0]["playlist"], str(film))
+
+    def test_playlist_chosen_from_the_other_disc(self):
+        _, film = self.split(lengths=(5000, 6000))
+        self.held("multiple movie discs")
+        self.act("choose", picks={self.shown()["choices"]["names"][0]: str(film)})
+        self.replaced()
+        self.assertEqual(self.convert.call_args.args[0], film)
+
+    def test_half_next_to_an_incomplete_disc(self):
+        with patch.object(worker, "discover", self.incomplete_second_disc(worker.discover)):
+            self.split()
+        self.held("0 distinct cuts")
+        self.assertTrue(self.shown()["choices"])
+
+    def incomplete_second_disc(self, discover):
+        def look(root):
+            if root.name == "FEATURE D2":
+                (root / "BDMV" / "index.bdmv").unlink(missing_ok=True)
+            return discover(root)
+
+        return look
+
     def test_approval_given_in_a_dry_run_waits_for_live_mode(self):
         self.missed()
         web.act({**self.shown(), "action": "approve"})

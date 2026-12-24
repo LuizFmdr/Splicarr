@@ -13,7 +13,7 @@ from .config import number, path, settings
 from .config import subtitles as subtitle_settings
 from .disc import Review
 from .web import Server
-from .worker import poll
+from .worker import parts, poll
 
 
 def show(job):
@@ -22,7 +22,8 @@ def show(job):
         print("  raw import", json.dumps(job["raw"]["file"]["path"]))
     for item in job.get("items", []):
         state = item.get("done") or ("check import" if item.get("submitting") else "pending")
-        print(" ", state, json.dumps(item["name"]), "<-", json.dumps(item["playlist"]))
+        sources = " + ".join(json.dumps(part["playlist"]) for part in parts(item))
+        print(" ", state, json.dumps(item["name"]), "<-", sources)
         for warning in item.get("warnings", []):
             print("   ", json.dumps(warning))
         if item.get("output"):

@@ -129,6 +129,118 @@ class Tests(unittest.TestCase):
             disc.numbering([self.bd], 3, self.root)
 
 
+class SplitMovieTests(unittest.TestCase):
+    """A film of 184 minutes on two discs, laid out like a real release of an opera."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "Opera 2006 [2-Disc Edition]"
+
+    def disc(self, name, *cuts):
+        """Add a disc. It numbers its playlists and clips from one, like every other disc."""
+        folder = self.root / name / "BDMV"
+        for n, seconds in enumerate(cuts, 1):
+            make_pl(folder, n, (n, seconds))
+        return folder
+
+    def match(self, runtime=184):
+        paths = disc.split_movie(disc.discover(self.root), runtime, self.root)
+        return [str(path.relative_to(self.root)) for path in paths]
+
+    def held(self, reason, **options):
+        with self.assertRaisesRegex(disc.Review, reason):
+            self.match(**options)
+
+    def test_parts_are_joined_in_the_order_of_the_disc_numbers(self):
+        # In the order of their paths, the second disc comes first.
+        self.disc("OPERA_D1", 510, 5705, 360)
+        self.disc("OPERA D2", 55, 5335)
+        names = [f"{name}/BDMV/PLAYLIST/00002.mpls" for name in ("OPERA_D1", "OPERA D2")]
+        self.assertEqual(self.match(), names)
+        self.disc("OPERA D3", 5400)
+        self.assertEqual(len(self.match(runtime=274)), 3)
+
+    def test_film_with_a_bonus_disc(self):
+        self.disc("D1", 11040)
+        self.disc("D2", 3600)
+        self.held("multiple movie discs")
+        # The film differs from a wrong runtime by exactly the length of the bonus feature.
+        self.held("differ too much", runtime=244)
+
+    def test_split_film_with_a_bonus_disc(self):
+        self.disc("D1", 5705)
+        self.disc("D2", 5335)
+        self.disc("D3", 3600)
+        self.held("do not add up")
+
+    def test_two_cuts_or_versions_of_a_film(self):
+        for other in (11040, 11060, 13000):
+            with self.subTest(other=other):
+                self.disc("D1", 11040)
+                self.disc("D2", other)
+                self.held("multiple movie discs")
+
+    def test_different_films(self):
+        self.disc("Film D1", 6600)
+        self.disc("Film D2", 7200)
+        self.held("do not add up")
+
+    def test_more_than_one_combination(self):
+        self.disc("D1", 5705, 5650)
+        self.disc("D2", 5335)
+        self.held("several combinations")
+        self.disc("D1", 5705, 4000)
+        self.disc("D2", 5335, 5335)
+        self.held("several combinations")
+
+    def test_only_the_longest_cut_of_a_disc_can_be_a_part(self):
+        self.disc("D1", 5705)
+        self.disc("D2", 5335, 7200)
+        self.held("do not add up")
+
+    def test_disc_numbers_have_to_be_complete(self):
+        for first, second, reason in (
+            ("D1", "D3", "duplicate or missing"),
+            ("D2", "D3", "duplicate or missing"),
+            ("OPERA D1", "BONUS D1", "duplicate or missing"),
+            ("OPERA Disc 1 of 3", "OPERA Disc 2 of 3", "duplicate or missing"),
+            ("D1", "ACT TWO", "missing or conflicting"),
+            ("D1", "D2 DISC 3", "missing or conflicting"),
+        ):
+            with self.subTest(first=first, second=second):
+                shutil.rmtree(self.root, ignore_errors=True)
+                self.disc(first, 5705)
+                self.disc(second, 5335)
+                self.held(reason)
+
+    def test_names_that_tell_discs_apart(self):
+        for first, second in (
+            ("OPERA D1", "BONUS D2"),
+            ("Film A (2000) D1", "Film B (2003) D2"),
+            ("OPERA Theatrical Cut D1", "OPERA Extended Cut D2"),
+        ):
+            with self.subTest(first=first, second=second):
+                shutil.rmtree(self.root, ignore_errors=True)
+                self.disc(first, 5705)
+                self.disc(second, 5335)
+                self.held("names differ")
+        shutil.rmtree(self.root)
+        self.disc("Disc 1 of 2", 5705)
+        self.disc("Disc 2 of 2", 5335)
+        self.assertEqual(len(self.match()), 2)
+
+    def test_no_runtime(self):
+        self.disc("D1", 5705)
+        self.disc("D2", 5335)
+        self.held("no reliable runtime", runtime=0)
+
+    def test_split_dvds_are_held(self):
+        make_dvd(self.root / "D1" / "VIDEO_TS", [(0, 5705)])
+        make_dvd(self.root / "D2" / "VIDEO_TS", [(0, 5335)])
+        self.held("multiple movie discs")
+
+
 class DvdTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

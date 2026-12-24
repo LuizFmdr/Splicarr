@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from splicarr import web, worker
+from splicarr.__main__ import show
 from splicarr.arr import Arr
 from splicarr.config import settings
 from tests.test_disc import make_clip, make_dvd, make_iso, make_pl
@@ -389,6 +390,122 @@ class WorkerTests(WorkerCase):
         self.assertEqual(len(self.posts), 1)
         self.assertEqual(self.job()["status"], "complete")
 
+    def split(self, *second):
+        """Replace the disc by two that each hold half of the film. Return both playlists."""
+        shutil.rmtree(self.bd)
+        halves = []
+        for n, cuts in ((1, [3100]), (2, second or [2900])):
+            folder = self.bd.parent / f"FEATURE D{n}" / "BDMV"
+            for ident, seconds in enumerate(cuts, 1):
+                halves.append(make_pl(folder, ident, (ident, seconds)))
+                make_clip(folder, ident)
+        return halves
+
+    def test_film_on_two_discs_is_joined_and_imported_once(self):
+        halves = self.split()
+        self.start()
+        self.assertEqual(self.job()["status"], "complete")
+        (item,) = self.job()["items"]
+        self.assertEqual([part["playlist"] for part in item["parts"]], list(map(str, halves)))
+        self.assertNotIn("playlist", item)
+        source, _, _, _, more = self.convert.call_args.args
+        self.assertEqual([source, *more], halves)
+        self.assertEqual(len(self.posts), 1)
+        self.assertFalse(list(self.cfg.stage.iterdir()))
+        (shown,) = next(web.jobs(self.cfg))["items"]
+        self.assertEqual(shown["parts"], list(map(str, halves)))
+        with patch("builtins.print") as output:
+            show(self.job())
+        self.assertIn(" + ".join(json.dumps(str(p)) for p in halves), output.mock_calls[1].args)
+
+    def test_plan_for_two_discs_can_be_approved_in_a_dry_run(self):
+        self.split()
+        self.rows.append(self.row)
+        dry = replace(self.cfg, dry_run=True)
+        worker.poll(self.app, dry, Mock())
+        with patch.dict(os.environ, {"DRY_RUN": "true"}):
+            web.act({**next(web.jobs(dry)), "action": "approve"})
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertEqual(len(self.posts), 1)
+
+    def test_restart_during_a_join(self):
+        self.split()
+        self.poll()
+        self.rows.append(self.row)
+        self.convert.side_effect = TimeoutError
+        self.poll()
+        self.assertEqual(self.job()["status"], "active")
+        self.assertEqual(len(self.job()["items"][0]["parts"]), 2)
+        self.convert.side_effect = self.write_video
+        staged = self.interrupt_after_remux()
+        self.assertTrue(staged.exists())
+        self.convert.reset_mock()
+        self.poll()
+        self.convert.assert_not_called()
+        self.assertEqual(len(self.validate.call_args.args[-1]), 1)
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertEqual(len(self.posts), 1)
+
+    def test_second_disc_changed_during_a_join(self):
+        _, second = self.split()
+
+        def change(*args):
+            make_pl(second.parents[1], 1, (1, 2890))
+            return self.write_video(*args)
+
+        self.convert.side_effect = change
+        self.start()
+        self.assertFalse(self.posts)
+        self.assertIn("playlist changed", self.job()["reason"])
+
+    def test_incomplete_second_disc(self):
+        _, second = self.split()
+        (second.parents[1] / "STREAM/00001.m2ts").write_bytes(b"part")
+        self.start()
+        self.convert.assert_not_called()
+        self.assertIn("incomplete clip", self.job()["reason"])
+
+    def test_two_cuts_of_a_film_are_held_and_one_can_be_chosen(self):
+        first, _ = self.split(6000)
+        self.start()
+        self.convert.assert_not_called()
+        self.assertEqual(self.job()["reason"], "multiple movie discs")
+        held = next(web.jobs(self.cfg))
+        (name,) = held["choices"]["names"]
+        web.act({**held, "action": "choose", "picks": {name: str(first)}})
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertEqual(self.convert.call_args.args[-1], [])
+
+    def test_parts_of_an_unclear_film_can_be_chosen(self):
+        first, long, short = self.split(2900, 2890)
+        self.start()
+        self.assertIn("several combinations", self.job()["reason"])
+        held = next(web.jobs(self.cfg))
+        (name,) = held["choices"]["names"]
+        for wrong in ([], [str(first), str(first)], [str(long), str(short)], [str(first), "/x"]):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                web.act({**held, "action": "choose", "picks": {name: wrong}})
+        picks = {name: [str(first), str(short)]}
+        web.act({**held, "action": "choose", "picks": picks})
+        self.assertEqual(next(web.jobs(self.cfg))["choices"]["picks"], picks)
+        self.poll()
+        self.assertEqual(self.job()["status"], "complete")
+        self.assertEqual(self.convert.call_args.args[0], first)
+        self.assertEqual(self.convert.call_args.args[-1], [short])
+
+    def test_dvd_titles_cannot_be_joined_by_choice(self):
+        self.split()
+        for n in (1, 2):
+            shutil.rmtree(self.bd.parent / f"FEATURE D{n}")
+            make_dvd(self.bd.parent / f"FEATURE D{n}" / "VIDEO_TS", [(0, 3000)])
+        self.start()
+        held = next(web.jobs(self.cfg))
+        picks = {held["choices"]["names"][0]: [p["playlist"] for p in held["choices"]["playlists"]]}
+        with self.assertRaisesRegex(ValueError, "DVD titles cannot be joined"):
+            web.act({**held, "action": "choose", "picks": picks})
+
     def test_low_space(self):
         self.cfg = replace(self.cfg, reserve=10**20)
         self.start()
@@ -473,7 +590,7 @@ class WorkerTests(WorkerCase):
         staged = self.interrupt_after_remux()
         self.validate.side_effect = worker.Review("lost chapters")
         self.poll()
-        self.validate.assert_called_once_with(self.pl, staged, self.info, unittest.mock.ANY)
+        self.validate.assert_called_once_with(self.pl, staged, self.info, unittest.mock.ANY, [])
         self.assertFalse(self.posts)
         self.assertIn("lost chapters", self.job()["reason"])
 

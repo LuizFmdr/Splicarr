@@ -7,6 +7,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -18,6 +19,54 @@ needs_dvd_tools = unittest.skipUnless(
     all(shutil.which(t) for t in ("ffmpeg", "ffprobe", "mkvmerge", "dvdauthor", "genisoimage")),
     "requires media tools, dvdauthor and genisoimage",
 )
+
+
+needs_media_tools = unittest.skipUnless(
+    all(shutil.which(t) for t in ("ffmpeg", "ffprobe", "mkvmerge")), "requires media tools"
+)
+
+
+def write_playlist(path, seconds, marks):
+    """Minimal PlayItem, stream table and chapter marks. No commercial disc data."""
+    item = b"00001M2TS" + bytes([0, 1, 0]) + struct.pack(">II", 0, seconds * 45000) + bytes(12)
+    item += struct.pack(">H", 14) + bytes(14)
+    body = struct.pack(">HHHH", 0, 1, 0, len(item)) + item
+    marks = struct.pack(">H", len(marks)) + b"".join(
+        struct.pack(">BBHIHI", 0, 1, 0, t * 45000, 65535, 0) for t in marks
+    )
+    path.write_bytes(
+        b"MPLS0200"
+        + struct.pack(">II", 60, 64 + len(body))
+        + bytes(44)
+        + struct.pack(">I", len(body))
+        + body
+        + struct.pack(">I", len(marks))
+        + marks
+    )
+
+
+def pgs(*times):
+    """Write PGS subtitles that show a small box at each time, for two seconds."""
+
+    def segment(time, kind, data=b""):
+        return b"PG" + struct.pack(">IIBH", time * 90000, 0, kind, len(data)) + data
+
+    def composition(number, state, *place):
+        header = struct.pack(">HHBHBBBB", 1920, 1080, 16, number, state, 0, 0, bool(place))
+        return header + (struct.pack(">HBBHH", 0, 0, 0, *place) if place else b"")
+
+    window = struct.pack(">BBHHHH", 1, 0, 100, 900, 8, 8)
+    pixels = b"\0\x88\1\0\0" * 8
+    picture = b"\0\0\0\xc0" + struct.pack(">I", len(pixels) + 4)[1:] + struct.pack(">HH", 8, 8)
+    result = b""
+    for n, time in enumerate(times):
+        result += segment(time, 0x16, composition(2 * n, 0x80, 100, 900))
+        result += segment(time, 0x17, window)
+        result += segment(time, 0x14, b"\0\0\1\xeb\x80\x80\xff")
+        result += segment(time, 0x15, picture + pixels) + segment(time, 0x80)
+        result += segment(time + 2, 0x16, composition(2 * n + 1, 0))
+        result += segment(time + 2, 0x17, window) + segment(time + 2, 0x80)
+    return result
 
 
 def tool(command, *args, **options):
@@ -126,9 +175,150 @@ class MediaTests(unittest.TestCase):
             media.convert(self.pl, self.out, self.info, Mock())
         self.assertEqual(self.out.read_bytes(), b"preserve")
 
-    @unittest.skipUnless(
-        all(shutil.which(t) for t in ("ffmpeg", "ffprobe", "mkvmerge")), "requires media tools"
-    )
+    def check_join(self, chapters=(0, 60, 120, 180), gaps=()):
+        """Validate a joined file of 120 and 100 seconds with these chapters and missing packets."""
+        second = make_pl(self.root / "D2" / "BDMV", 1, (1, 100))
+        info = dict(self.info, chapters=[{"num_entries": 2}, {"num_entries": 2}])
+        result = dict(self.info, chapters=[{"num_entries": 4}])
+        found = {
+            "format": {"duration": 220},
+            "chapters": [{"start_time": str(t)} for t in chapters],
+            "packets": [
+                {"stream_index": n, "pts_time": str(114 + t / 10)}
+                for n in range(3)
+                for t in range(120)
+                if (n, t) not in gaps
+            ],
+        }
+        with (
+            patch.object(media, "identify", return_value=result),
+            patch.object(media, "run", return_value=json.dumps(found)),
+        ):
+            media.validate(self.pl, self.out, info, Mock(), [second])
+
+    def test_reject_a_bad_seam_between_two_discs(self):
+        self.check_join()
+        with self.assertRaisesRegex(Review, "misplaced chapters"):
+            self.check_join(chapters=(0, 1, 60, 61))
+        for track in range(3):
+            with self.subTest(track=track), self.assertRaisesRegex(Review, "gap"):
+                self.check_join(gaps={(track, t) for t in range(60, 70)})
+        with self.assertRaisesRegex(Review, "gap"):
+            self.check_join(gaps={(2, t) for t in range(60, 120)})
+        self.check_join(gaps={(3, t) for t in range(120)})
+
+    def test_reject_parts_with_different_tracks(self):
+        second = make_pl(self.root / "D2" / "BDMV", 1, (1, 100))
+        video, english, french, spanish = self.tracks
+        for name, tracks in {
+            "same": self.tracks,
+            "order": [video, dict(english, id=2), dict(french, id=1), spanish],
+            "missing": self.tracks[:-1],
+            "codec": [video, dict(english, codec="DTS"), french, spanish],
+            "language": [*self.tracks[:-1], track(3, "subtitles", "PGS", "ita")],
+            "channels": [
+                *self.tracks[:2],
+                track(2, "audio", "AC-3", "fra", audio_channels=2),
+                spanish,
+            ],
+            "picture": [track(0, "video", "AVC", pixel_dimensions="1440x1080"), *self.tracks[1:]],
+        }.items():
+            infos = [dict(self.info), dict(self.info, tracks=tracks)]
+            with (
+                self.subTest(name=name),
+                patch.object(media, "check_source", return_value=100),
+                patch.object(media, "identify", side_effect=infos),
+                patch.object(media, "clip_setups", return_value={"same"}),
+            ):
+                if name != "same":
+                    with self.assertRaisesRegex(Review, "tracks of the discs differ"):
+                        media.inspect(self.pl, Mock(), [second])
+                    continue
+                size, info, _ = media.inspect(self.pl, Mock(), [second])
+                self.assertEqual(size, 200)
+                self.assertEqual(info["chapters"], [{"num_entries": 3}] * 2)
+
+    def write_disc(self, name, seconds, languages=("eng", "fra"), marks=(0, 30), settings="ref=1"):
+        """Encode a disc with a picture, two audio and two PGS tracks. Return its playlist."""
+        bd = self.root / name / "BDMV"
+        stream = bd / "STREAM/00001.m2ts"
+        for folder in ("STREAM", "CLIPINF", "PLAYLIST"):
+            (bd / folder).mkdir(parents=True)
+        subtitle = self.root / f"{name}.sup"
+        subtitle.write_bytes(pgs(0, seconds - 10))
+        command = "ffmpeg -v error -f lavfi -i testsrc2=size=1920x1080:rate=5 -f lavfi -i sine"
+        command += f" -i {subtitle} -i {subtitle} -t {seconds} -map 0:v -map 1:a -map 1:a -map 2"
+        command += f" -map 3 -c:v libx264 -preset ultrafast -threads 2 -x264-params {settings}"
+        command += " -c:a ac3 -ar 48000 -c:s copy -muxdelay 0 -f mpegts -mpegts_m2ts_mode 1"
+        for kind in "as":
+            for n, language in enumerate(languages):
+                command += f" -metadata:s:{kind}:{n} language={language}"
+        tool(command, stream)
+        size = struct.pack(">I", stream.stat().st_size // 192)
+        (bd / "CLIPINF/00001.clpi").write_bytes(b"HDMV0200" + bytes(48) + size + bytes(200))
+        (bd / "index.bdmv").write_bytes(b"INDX0200" + bytes(64))
+        write_playlist(bd / "PLAYLIST/00001.mpls", seconds, marks)
+        return bd / "PLAYLIST/00001.mpls"
+
+    @needs_media_tools
+    def test_real_film_on_two_discs(self):
+        with ThreadPoolExecutor(2) as pool:
+            first, second, swapped, other = pool.map(
+                lambda options: self.write_disc(**options),
+                (
+                    {"name": "D1", "seconds": 62},
+                    {"name": "D2", "seconds": 64, "marks": (0, 20, 40)},
+                    {"name": "swapped", "seconds": 61, "languages": ("fra", "eng")},
+                    {"name": "other", "seconds": 61, "settings": "ref=3:cabac=1"},
+                ),
+            )
+        # A playlist can go on with a clip whose tracks have other languages or speakers.
+        self.assertEqual(len(media.clip_setups(first, Mock())), 1)
+        folder = first.parents[1]
+        original, clip = folder / "STREAM/00001.m2ts", folder / "STREAM/00002.m2ts"
+        make_pl(folder, 2, (1, 62), (2, 62))
+        command = f"ffmpeg -y -v error -i {original} -t 5 -map 0 -c copy"
+        for change in (
+            "-metadata:s:a:1 language=eng",
+            "-c:a:1 ac3 -ac 3 -channel_layout:a:1 2.1",
+            "-c:a:1 ac3 -ac 3 -channel_layout:a:1 3.0",
+        ):
+            tool(f"{command} {change} -f mpegts -mpegts_m2ts_mode 1", clip)
+            setups = media.clip_setups(folder / "PLAYLIST/00002.mpls", Mock())
+            self.assertEqual(len(setups), 2, change)
+            kinds = json.loads(max(setups, key=lambda s: "2.1" in s or "3.0" in s))[1]
+            if "-ac" in change:
+                self.assertIn(change[-3:], [s.get("channel_layout") for s in kinds])
+        clip.unlink()
+        (folder / "PLAYLIST/00002.mpls").unlink()
+        with self.assertRaisesRegex(Review, "tracks of the discs differ"):
+            media.inspect(first, Mock(), [swapped])
+        # mkvmerge joins these without a warning, and the second part does not decode.
+        with self.assertRaisesRegex(Review, "tracks or video settings"):
+            media.inspect(first, Mock(), [other])
+
+        size, info, _ = media.inspect(first, Mock(), [second])
+        self.assertEqual(size, sum(disc.check_source(p) for p in (first, second)))
+        self.assertEqual(media.convert(first, self.out, info, Mock(), [second]), [])
+        media.validate(first, self.out, info, Mock(), [second])
+
+        def pictures(file):
+            lines = tool(f"ffmpeg -v error -i {file} -map 0:v -f framemd5 -").decode().splitlines()
+            return [line.split(",")[-1] for line in lines if not line.startswith("#")]
+
+        sources = [p.parents[1] / "STREAM/00001.m2ts" for p in (first, second)]
+        self.assertEqual(pictures(self.out), [*pictures(sources[0]), *pictures(sources[1])])
+        found = json.loads(tool("ffprobe -v error -of json -show_chapters -show_packets", self.out))
+        starts = [float(c["start_time"]) for c in found["chapters"]]
+        for actual, expected in zip(starts, (0, 30, 62, 82, 102), strict=True):
+            self.assertAlmostEqual(actual, expected, delta=0.1)
+        for n in (3, 4):
+            # Each subtitle has a packet to show it and one to remove it two seconds later.
+            shown = [float(p["pts_time"]) for p in found["packets"] if p["stream_index"] == n]
+            for actual, expected in zip(shown[::2], (0, 52, 62, 116), strict=True):
+                self.assertAlmostEqual(actual, expected, delta=0.1)
+
+    @needs_media_tools
     def test_real_playlist(self):
         bd = self.pl.parents[1]
         stream = bd / "STREAM/00001.m2ts"
@@ -183,22 +373,7 @@ class MediaTests(unittest.TestCase):
         meta.write_bytes(
             b"HDMV0200" + bytes(48) + struct.pack(">I", stream.stat().st_size // 192) + bytes(200)
         )
-        # Minimal PlayItem, stream table and two chapter marks. No commercial disc data.
-        item = b"00001M2TS" + bytes([0, 1, 0]) + struct.pack(">II", 0, 62 * 45000) + bytes(12)
-        item += struct.pack(">H", 14) + bytes(14)
-        body = struct.pack(">HHHH", 0, 1, 0, len(item)) + item
-        marks = struct.pack(">H", 2) + b"".join(
-            struct.pack(">BBHIHI", 0, 1, 0, t * 45000, 65535, 0) for t in (0, 30)
-        )
-        self.pl.write_bytes(
-            b"MPLS0200"
-            + struct.pack(">II", 60, 64 + len(body))
-            + bytes(44)
-            + struct.pack(">I", len(body))
-            + body
-            + struct.pack(">I", len(marks))
-            + marks
-        )
+        write_playlist(self.pl, 62, (0, 30))
         _, info, height = media.inspect(self.pl, Mock())
         self.assertEqual(height, 1080)
         self.assertEqual(sum(c["num_entries"] for c in info["chapters"]), 2)
