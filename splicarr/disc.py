@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 SECTOR = 2048  # DVD addresses count sectors.
+DISC_NUMBER = re.compile(
+    r"(?i)(?:^|[^a-z0-9]|(?<=\d))(?:d(?:isc|isk)?|bd(?!25|50|66|100)"
+    r"|dvd(?![ ._-]*(?:5|9|10|14|18)(?!\d)))[ ._-]*0*(\d{1,2})(?!\d)"
+)
 
 
 class Review(Exception):
@@ -429,16 +433,76 @@ def choices(targets, discs, runtime=None):
     return {"targets": targets, "playlists": found} if targets and found else None
 
 
+def fits(seconds, runtime):
+    return abs(seconds - runtime * 60) <= max(180, runtime * 60 * 0.04)
+
+
 def movie(disc, runtime):
     require(runtime and runtime > 0, "no reliable runtime")
     matches = []
     for items, path in titles(disc).items():
-        plain, film = misses(path, length(items), runtime)
+        seconds = length(items)
         # Not every PAL film is sped up, so a cut may fit either way. If two do, the user decides.
-        if plain <= max(180, runtime * 60 * 0.04) or film <= 180:
+        if fits(seconds, runtime) or misses(path, seconds, runtime)[1] <= 180:
             matches.append(path)
     require(len(matches) == 1, f"{len(matches)} distinct cuts match movie runtime")
     return matches[0]
+
+
+def split_movie(discs, runtime, root):
+    """Match a film that is split across all discs of a release. Return its parts in order."""
+    require(runtime and runtime > 0, "no reliable runtime")
+    found = {}
+    # DVD titles are copied by FFmpeg, which cannot join them.
+    require(discs[0].name == "BDMV", "multiple movie discs")
+    for disc in discs:
+        found[disc] = sorted(((length(i), p) for i, p in titles(disc).items()), reverse=True)
+        whole = any(fits(seconds, runtime) for seconds, _ in found[disc])
+        require(not whole, "multiple movie discs")
+    order, names = {}, set()
+    for disc in discs:
+        label = str(disc.relative_to(root).parent)
+        numbers = disc_numbers(label)
+        require(len(numbers) == 1, "missing or conflicting disc number")
+        order[numbers.pop()] = disc
+        names.add(without_number(label))
+        totals = re.findall(r"(?i)\d[ ._-]*of[ ._-]*0*(\d{1,2})(?!\d)", label)
+        require(set(map(int, totals)) <= {len(discs)}, "duplicate or missing disc number")
+    require(sorted(order) == list(range(1, len(discs) + 1)), "duplicate or missing disc number")
+    # Other words can name a bonus disc, another version or another film.
+    require(len(names) == 1, "the disc names differ in more than the number")
+    cuts = [found[order[n]] for n in sorted(order)]
+    total = sum(disc[0][0] for disc in cuts)
+    require(fits(total, runtime), "the longest cuts of the discs do not add up to the runtime")
+    # A bonus feature can fill the gap to a wrong runtime, but it is rarely this long.
+    even = all(disc[0][0] * len(cuts) * 3 >= total * 2 for disc in cuts)
+    require(even, "the longest cuts of the discs differ too much to be parts of one film")
+    # If any other combination fits, so does one with the runner-up of a single disc.
+    unique = not any(fits(total - disc[0][0] + disc[1][0], runtime) for disc in cuts if disc[1:])
+    require(unique, "several combinations of cuts match movie runtime")
+    return [disc[0][1] for disc in cuts]
+
+
+def disc_numbers(label):
+    return set(map(int, DISC_NUMBER.findall(label)))
+
+
+def without_number(label):
+    return DISC_NUMBER.sub(" ", label).casefold()
+
+
+def other_discs(folder):
+    """Find the discs next to this one whose names differ from it only in the disc number."""
+    if not disc_numbers(folder.name):
+        return []
+    return sorted(
+        other
+        for other in folder.parent.iterdir()
+        if other != folder
+        and disc_numbers(other.name)
+        and without_number(other.name) == without_number(folder.name)
+        and (other / "BDMV").is_dir()
+    )
 
 
 def divide(cuts, singles):
@@ -498,14 +562,10 @@ def numbering(discs, season_hint, root):
         require(len(set(map(int, seasons))) <= 1, "conflicting season labels")
         season = int(seasons[-1]) if seasons else season_hint
         require(season and (not season_hint or season == season_hint), "ambiguous season")
-        numbers = re.findall(
-            r"(?i)(?:^|[^a-z0-9]|(?<=\d))(?:d(?:isc|isk)?|bd(?!25|50|66|100)"
-            r"|dvd(?![ ._-]*(?:5|9|10|14|18)(?!\d)))[ ._-]*0*(\d{1,2})(?!\d)",
-            label,
-        )
-        require(len(set(map(int, numbers))) <= 1, "conflicting disc labels")
+        numbers = disc_numbers(label)
+        require(len(numbers) <= 1, "conflicting disc labels")
         require(numbers or len(discs) == 1, "missing disc number")
-        number = int(numbers[-1]) if numbers else 1
+        number = min(numbers, default=1)
         require(number and number not in groups[season], "duplicate or missing disc number")
         groups[season][number] = d
     for seq in groups.values():

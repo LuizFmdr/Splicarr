@@ -236,7 +236,38 @@ def tracks(info):
     )
 
 
-def inspect(playlist, heartbeat):
+def layout(info):
+    """Describe the tracks in order, with everything that has to agree before parts are joined."""
+    names = (
+        "language",
+        "audio_channels",
+        "audio_sampling_frequency",
+        "audio_bits_per_sample",
+        "pixel_dimensions",
+        "display_dimensions",
+    )
+    return [
+        (t["id"], t["type"], t["codec"], *(t["properties"].get(name) for name in names))
+        for t in info["tracks"]
+    ]
+
+
+def clip_setups(playlist, heartbeat):
+    """Describe the tracks and decoder settings of every clip. An MKV keeps those of the first."""
+    command = ["ffprobe", "-v", "error", "-of", "json", "-show_data_hash", "md5"]
+    command += ["-show_entries", "stream=codec_name,codec_type,channel_layout,extradata_hash"]
+    found = set()
+    for clip in {clip for clip, _, _ in parse(playlist)}:
+        file = playlist.parents[1] / "STREAM" / (clip + ".m2ts")
+        streams = json.loads(run([*command, str(file)], heartbeat, 240))["streams"]
+        video = [s for s in streams if s["codec_type"] == "video"]
+        require(video and "extradata_hash" in video[0], "could not read the video settings")
+        found.add(json.dumps([layout(identify(file, heartbeat)), streams], sort_keys=True))
+    return found
+
+
+def inspect(playlist, heartbeat, more=()):
+    """Check a playlist and describe its tracks. More playlists continue it on other discs."""
     size = check_source(playlist)
     dvd = is_dvd(playlist)
     info = identify_dvd(playlist, heartbeat) if dvd else identify(playlist, heartbeat)
@@ -254,11 +285,23 @@ def inspect(playlist, heartbeat):
     require(any(t["type"] == "audio" for t in info["tracks"]), "no audio")
     height = int(video[0]["properties"]["pixel_dimensions"].split("x")[1])
     require(height in ((480, 576) if dvd else (1080, 2160)), f"unmapped resolution {height}")
+    if more:
+        # mkvmerge joins tracks by position and does not complain when they differ.
+        others = [inspect(part, heartbeat) for part in more]
+        same = all(layout(other) == layout(info) for _, other, _ in others)
+        require(same, "the tracks of the discs differ")
+        setups = set().union(*(clip_setups(part, heartbeat) for part in (playlist, *more)))
+        require(len(setups) == 1, "the tracks or video settings of the clips differ")
+        size += sum(part for part, _, _ in others)
+        info["chapters"] = [
+            {"num_entries": sum(ch["num_entries"] for ch in part.get("chapters", []))}
+            for part in (info, *(other for _, other, _ in others))
+        ]
     # A DVD title is copied to staging before it becomes an MKV.
     return size * 2 if dvd else size, info, height
 
 
-def convert(playlist, output, info, heartbeat):
+def convert(playlist, output, info, heartbeat, more=()):
     partial = output.with_suffix(".partial")
     require(not partial.is_symlink() and not output.is_symlink(), "unsafe staging path")
     require(not output.exists(), "staged file already exists, inspect before retry")
@@ -267,6 +310,8 @@ def convert(playlist, output, info, heartbeat):
     require(not os.path.lexists(scratch), "partial file already exists, inspect before retry")
     audio = ",".join(str(t["id"]) for t in info["tracks"] if t["type"] == "audio")
     command = ["mkvmerge", "--quiet", "-o", str(partial), "--audio-tracks", audio, str(playlist)]
+    for part in more:
+        command += ["--audio-tracks", audio, f"+{part}"]
     try:
         if is_dvd(playlist):
             scratch.mkdir()
@@ -274,7 +319,7 @@ def convert(playlist, output, info, heartbeat):
             write_details(scratch, info, marks, subtitles)
             command = dvd_command(scratch, partial, info, marks[0])
         text = run(command, heartbeat)
-        validate(playlist, partial, info, heartbeat)
+        validate(playlist, partial, info, heartbeat, more)
         # Flush the validated file before publishing its final name.
         with partial.open("rb") as stream:
             os.fsync(stream.fileno())
@@ -285,7 +330,7 @@ def convert(playlist, output, info, heartbeat):
     return messages(text, "Warning")
 
 
-def validate(playlist, path, info, heartbeat):
+def validate(playlist, path, info, heartbeat, more=()):
     result = identify(path, heartbeat)
     require(tracks(info) == tracks(result), "track count, language or channel mismatch")
     expected = sum(ch["num_entries"] for ch in info.get("chapters", []))
@@ -308,6 +353,22 @@ def validate(playlist, path, info, heartbeat):
             240,
         )
     )
-    require(
-        abs(float(probe["format"]["duration"]) - length(parse(playlist))) < 2, "runtime mismatch"
-    )
+    lengths = [length(parse(part)) for part in (playlist, *more)]
+    require(abs(float(probe["format"]["duration"]) - sum(lengths)) < 2, "runtime mismatch")
+    for n, at in enumerate(itertools.accumulate(lengths[:-1]), 1):
+        check_join(path, at, result, info["chapters"][n:], heartbeat)
+
+
+def check_join(path, at, result, chapters, heartbeat):
+    """Check that chapters, picture and sound go on where the next disc starts."""
+    command = ["ffprobe", "-v", "error", "-of", "json", "-show_chapters", "-show_entries"]
+    command += ["packet=stream_index,pts_time", "-read_intervals", f"{at - 5:.3f}%{at + 5:.3f}"]
+    found = json.loads(run([*command, str(path)], heartbeat, 240))
+    later = sum(float(chapter["start_time"]) > at - 2 for chapter in found["chapters"])
+    require(later >= sum(ch["num_entries"] for ch in chapters), "misplaced chapters")
+    for n, track in enumerate(result["tracks"]):
+        if track["type"] in ("video", "audio"):
+            times = [float(p["pts_time"]) for p in found["packets"] if p["stream_index"] == n]
+            times = sorted([at - 5, *(t for t in times if abs(t - at) < 5), at + 5])
+            gap = max(b - a for a, b in itertools.pairwise(times))
+            require(gap < 1, "gap in the picture or sound between two discs")
