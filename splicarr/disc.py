@@ -441,9 +441,9 @@ def movie(disc, runtime):
     require(runtime and runtime > 0, "no reliable runtime")
     matches = []
     for items, path in titles(disc).items():
-        _, film = misses(path, length(items), runtime)
+        seconds = length(items)
         # Not every PAL film is sped up, so a cut may fit either way. If two do, the user decides.
-        if fits(length(items), runtime) or film <= 180:
+        if fits(seconds, runtime) or misses(path, seconds, runtime)[1] <= 180:
             matches.append(path)
     require(len(matches) == 1, f"{len(matches)} distinct cuts match movie runtime")
     return matches[0]
