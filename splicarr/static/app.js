@@ -221,13 +221,24 @@ const clock = (s) =>
   [s / 3600, (s / 60) % 60, s % 60].map((n) => String(Math.floor(n)).padStart(2, "0")).join(":");
 function picker(j) {
   const { names, playlists, picks } = j.choices;
+  // Only a film on several Blu-rays can be joined. It gets one field per disc.
+  const discs = new Set(playlists.map((p) => p.playlist.split("/BDMV/PLAYLIST/")[0]));
+  const joins = j.app === "radarr" && playlists[0].playlist.includes("/BDMV/PLAYLIST/");
+  const fields = names.flatMap((name) =>
+    Array.from({ length: joins ? discs.size : 1 }, (_, n) => [name, n]),
+  );
   return (
-    '<div class="detail"><strong>Choose playlists</strong><p>Compare the lengths with your disc. Titles left empty are not imported.</p></div>' +
-    names
+    '<div class="detail"><strong>Choose playlists</strong><p>Compare the lengths with your disc. Titles left empty are not imported.' +
+    (fields.length > names.length
+      ? " If the film is split across discs, choose its parts in the order they play. One playlist alone is imported as the whole film."
+      : "") +
+    "</p></div>" +
+    fields
       .map(
-        (name) =>
+        ([name, n]) =>
           '<label class="field"><span>' +
           esc(name) +
+          (n ? " · part " + (n + 1) : "") +
           '</span><select data-pick="' +
           esc(name) +
           '"><option value="">Not selected</option>' +
@@ -238,7 +249,7 @@ function picker(j) {
                 '<option value="' +
                 esc(p.playlist) +
                 '"' +
-                (picks[name] === p.playlist ? " selected" : "") +
+                ([].concat(picks[name] || [])[n] === p.playlist ? " selected" : "") +
                 ">" +
                 esc(clock(p.seconds) + " · " + file + " · " + disc.split("/").pop()) +
                 " · " +
@@ -260,14 +271,15 @@ async function act(j, button) {
   const picks = {};
   if (choosing) {
     for (const el of modal.querySelectorAll("[data-pick]"))
-      if (el.value) picks[el.dataset.pick] = el.value;
-    const used = Object.values(picks);
+      if (el.value) (picks[el.dataset.pick] ||= []).push(el.value);
+    const used = Object.values(picks).flat();
     if (!used.length || new Set(used).size < used.length) {
       $("#pick-result").textContent = used.length
-        ? "Choose a different playlist for each episode."
+        ? "Choose each playlist only once."
         : "Choose at least one playlist.";
       return;
     }
+    for (const title in picks) if (picks[title].length === 1) picks[title] = picks[title][0];
   }
   const replacing = name === "retry" && Boolean(j.replaces);
   if (
@@ -335,9 +347,10 @@ function detail(j) {
           (i) =>
             '<div class="detail"><strong>' +
             esc(i.name) +
-            "</strong><p>" +
-            esc(i.playlist) +
-            "</p>" +
+            "</strong>" +
+            (i.parts || [i.playlist])
+              .map((p, n) => "<p>" + (i.parts ? "Part " + (n + 1) + " · " : "") + esc(p) + "</p>")
+              .join("") +
             (i.output ? "<p>Staged path · " + esc(i.output) + "</p>" : "") +
             "<small>" +
             esc(i.done || (i.submitting ? "Check import" : "Pending")) +
@@ -603,7 +616,7 @@ const verdicts = {
   unmatched: ["review", "warn", "The subtitle belongs to another episode, and there is no replacement."],
   off: ["review", "warn", "The lines are out of sync. SUBTITLES=fix moves them."],
   unsure: ["review", "warn", "The subtitle seems right, but the speech is too unclear to move it."],
-  waiting: ["clock", "warn", "The subtitle provider is paused. Splicarr asks again later."],
+  waiting: ["clock", "warn", "Bazarr has no other subtitle to offer now. Splicarr asks again later."],
   fixed: ["check", "good", "Splicarr repaired this file."],
   requested: ["download", "", "Splicarr asked Bazarr for another subtitle."],
   restored: ["undo", "", "The original is back in place. Splicarr leaves this file alone."],
@@ -873,9 +886,62 @@ function connect(app) {
   };
   if ($("#remove"))
     $("#remove").onclick = (e) => {
-      if (confirm("Remove this connection and its saved key? Job records are retained."))
+      if (
+        confirm(
+          "Remove this connection and its saved key? Job records are retained." +
+            (data.polls[app]?.holding
+              ? " " +
+                cap(app) +
+                " keeps leaving disc folders in its queue. To change that, cancel and use Stop Holding first."
+              : ""),
+        )
+      )
         commit({ [url]: "" }, e.currentTarget);
     };
+}
+function holds() {
+  const listed = apps.filter((app) => data.polls[app]?.holding != null);
+  if (!listed.length) return "";
+  return (
+    "<fieldset><legend>Disc folders</legend><p>Sonarr and Radarr can import a raw stream from a disc before Splicarr gets to it. When an app holds disc folders, they wait in its queue for Splicarr. Other downloads import as usual. ISO images are not held." +
+    (dry() ? " While Dry Run is on, nothing imports held discs." : "") +
+    "</p><dl>" +
+    listed
+      .map((app) => {
+        const on = data.polls[app].holding;
+        return (
+          "<dt>" +
+          cap(app) +
+          '</dt><dd><span class="' +
+          (on ? "good" : "muted") +
+          '">' +
+          (on ? "Held for Splicarr" : "Not held") +
+          '</span> <button class="btn" data-hold="' +
+          app +
+          '" aria-label="' +
+          (on ? "Stop holding" : "Hold") +
+          " disc folders in " +
+          cap(app) +
+          '">' +
+          (on ? "Stop Holding" : "Hold Discs") +
+          "</button></dd>"
+        );
+      })
+      .join("") +
+    "</dl></fieldset>"
+  );
+}
+async function hold(button) {
+  const app = button.dataset.hold;
+  button.disabled = true;
+  try {
+    const r = await api("hold", { app, hold: !data.polls[app].holding });
+    await reload();
+    message(r.message);
+  } catch (e) {
+    button.disabled = false;
+    message(e.message, true);
+  }
 }
 function settings() {
   tools.innerHTML =
@@ -921,8 +987,10 @@ function settings() {
           );
         })
         .join("") +
-      "</div>";
+      "</div>" +
+      holds();
     content.querySelectorAll(".card").forEach((el) => (el.onclick = () => connect(el.dataset.app)));
+    content.querySelectorAll("[data-hold]").forEach((el) => (el.onclick = () => hold(el)));
     return;
   }
   tools.insertAdjacentHTML(
@@ -935,6 +1003,12 @@ function settings() {
       "DRY_RUN",
       "Dry Run",
       "Preview matches without creating MKVs or importing. Changes apply after the current poll finishes.",
+      "checkbox",
+    ) +
+    field(
+      "REPLACE_RAW",
+      "Replace Raw Imports",
+      "When Radarr has imported a raw disc by itself, replace that file with the MKV without asking. Only a clear match goes ahead. Radarr moves the raw file to its recycle bin, or deletes it if there is none. Entries that already wait for approval keep waiting.",
       "checkbox",
     ) +
     field(

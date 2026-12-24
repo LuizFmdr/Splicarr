@@ -349,6 +349,92 @@ class ReplacementTests(RawImportCase):
         self.assertEqual(self.clip.read_bytes(), bytes(192))
         self.assertEqual(other.read_bytes(), b"other")
 
+    def split(
+        self, folder="Feature", names=("FEATURE D1", "FEATURE D2"), lengths=(3100, 2900), queue=()
+    ):
+        """Two discs with half of the film each. Radarr takes the stream of the first one."""
+        shutil.rmtree(self.bd)
+        found = []
+        for name, seconds in zip(names, lengths, strict=True):
+            bd = self.cfg.downloads / folder / name / "BDMV"
+            found.append(make_pl(bd, 1, (1, seconds)))
+            make_clip(bd, 1)
+        self.pl, self.clip = found[0], found[0].parents[1] / "STREAM/00001.m2ts"
+        self.poll()
+        event = self.import_raw()
+        path = Path("/incoming") / self.clip.relative_to(self.cfg.downloads)
+        event["data"]["droppedPath"] = str(path)
+        self.rows.extend(queue)
+        self.poll()
+        return found
+
+    def test_raw_import_of_one_half_is_replaced_by_the_whole_film(self):
+        halves = self.split()
+        self.assertEqual(self.job()["status"], "planned")
+        (item,) = self.job()["items"]
+        self.assertEqual([p["playlist"] for p in item["parts"]], list(map(str, halves)))
+        self.assertFalse(self.posts)
+        self.act("approve")
+        self.replaced()
+        self.assertEqual(self.convert.call_args.args[-1], halves[1:])
+
+    def test_half_whose_other_disc_is_not_part_of_the_release(self):
+        for folder, names in (
+            ("Feature", ("FEATURE D1", "OTHER D2")),
+            ("Feature", ("FEATURE", "FEATURE D2")),
+            # Folders right in the downloads path are separate downloads.
+            (".", ("FEATURE D1", "FEATURE D2")),
+        ):
+            with self.subTest(folder=folder, names=names):
+                self.split(folder, names)
+                self.held("0 distinct cuts")
+                (name,) = self.shown()["choices"]["names"]
+                self.assertEqual(name, "Feature (2001)")
+                self.assertEqual(len(self.shown()["choices"]["playlists"]), 1)
+                for name in names:
+                    shutil.rmtree(self.cfg.downloads / folder / name)
+                for file in self.cfg.state.iterdir():
+                    file.unlink()
+                self.bd.mkdir(parents=True)
+                self.history.clear()
+
+    def test_half_whose_other_disc_is_a_separate_download(self):
+        other = dict(self.row, downloadId="2", movieId=2, sizeleft=1, status="downloading")
+        self.split(queue=[dict(other, outputPath="/incoming/Feature/FEATURE D2")])
+        self.held("0 distinct cuts")
+
+    def test_half_from_a_download_that_the_queue_still_lists(self):
+        self.split(queue=[dict(self.row, trackedDownloadState="imported")])
+        self.assertEqual(self.job()["status"], "planned")
+        self.assertEqual(len(self.job()["items"][0]["parts"]), 2)
+
+    def test_whole_film_next_to_a_bonus_disc_matches_as_before(self):
+        with patch.object(worker, "rest_of_release", side_effect=AssertionError):
+            film, _ = self.split(lengths=(6000, 1800))
+        self.assertEqual(self.job()["status"], "planned")
+        self.assertEqual(self.job()["items"][0]["playlist"], str(film))
+
+    def test_playlist_chosen_from_the_other_disc(self):
+        _, film = self.split(lengths=(5000, 6000))
+        self.held("multiple movie discs")
+        self.act("choose", picks={self.shown()["choices"]["names"][0]: str(film)})
+        self.replaced()
+        self.assertEqual(self.convert.call_args.args[0], film)
+
+    def test_half_next_to_an_incomplete_disc(self):
+        with patch.object(worker, "discover", self.incomplete_second_disc(worker.discover)):
+            self.split()
+        self.held("0 distinct cuts")
+        self.assertTrue(self.shown()["choices"])
+
+    def incomplete_second_disc(self, discover):
+        def look(root):
+            if root.name == "FEATURE D2":
+                (root / "BDMV" / "index.bdmv").unlink(missing_ok=True)
+            return discover(root)
+
+        return look
+
     def test_approval_given_in_a_dry_run_waits_for_live_mode(self):
         self.missed()
         web.act({**self.shown(), "action": "approve"})
@@ -615,6 +701,70 @@ class ReplacementTests(RawImportCase):
         self.act("retry")
         self.held("no longer holds the stream")
 
+    def test_automatic_replacement_of_a_raw_image(self):
+        self.cfg = replace(self.cfg, replace_raw=True)
+        self.image([(0, 6000)], [(1, 600)])
+        self.replaced()
+        self.assertEqual(self.convert.call_args.args[0], self.clip / "VIDEO_TS" / "title-01")
+
+
+class AutomaticTests(RawImportCase):
+    """REPLACE_RAW answers only the question that Approve asks. Every check still applies."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = replace(self.cfg, replace_raw=True)
+
+    def test_clear_match_needs_no_approval(self):
+        self.subtitle("Feature (2001) BR-DISK.en.srt")
+        self.missed()
+        self.replaced()
+        self.assertEqual(len(self.posts), 1)
+        self.assertTrue((self.folder / "Feature (2001) Remux-1080p.en.srt").is_file())
+        self.poll()
+        self.assertEqual(len(self.posts), 1)
+
+    def test_unclear_match_still_needs_a_choice(self):
+        make_pl(self.bd, 2, (1, 5999))
+        self.missed()
+        self.held("distinct cuts")
+        self.assertTrue(self.shown()["choices"])
+        self.assertTrue(self.raw.is_file())
+
+    def test_library_file_changed_during_the_remux(self):
+        def convert(*args):
+            self.raw.unlink()
+            self.mkv.write_bytes(b"better release")
+            self.library_file(42, self.mkv)
+            return self.write_video(*args)
+
+        self.convert.side_effect = convert
+        self.missed()
+        self.held("library file changed")
+        self.assertEqual(self.mkv.read_bytes(), b"better release")
+
+    def test_entries_that_wait_for_approval_keep_waiting(self):
+        self.cfg = replace(self.cfg, replace_raw=False)
+        self.missed()
+        self.cfg = replace(self.cfg, replace_raw=True)
+        self.poll()
+        self.assertEqual(self.shown()["status"], "planned")
+        self.assertFalse(self.posts)
+        self.act("approve")
+        self.replaced()
+
+    def test_import_during_the_remux_reuses_the_mkv(self):
+        def convert(*args):
+            self.import_raw()
+            return self.write_video(*args)
+
+        self.convert.side_effect = convert
+        self.start()
+        self.held("appeared during remux")
+        self.poll()
+        self.replaced()
+        self.convert.assert_called_once()
+
 
 class ChangeTests(RawImportCase):
     def upgrade(self, *_):
@@ -737,6 +887,13 @@ class ChangeTests(RawImportCase):
         self.poll()
         self.assertEqual(self.job()["status"], "planned")
         self.assertEqual([i["target"] for i in self.job()["items"]], [1, 2])
+
+    def test_automatic_replacement_after_a_match_to_another_movie(self):
+        self.cfg = replace(self.cfg, reserve=10**20, replace_raw=True)
+        self.start()
+        self.matched_to_another_movie()
+        self.assertIn("space", self.job()["reason"])
+        self.assertEqual([i["name"] for i in self.shown()["items"]], ["Correct (2001)"])
 
     def test_reassigned_title(self):
         self.missed()

@@ -1,4 +1,7 @@
-"""Small v3 Sonarr/Radarr client. No queue deletion or download-client writes."""
+"""Small v3 Sonarr/Radarr client. No queue deletion or download-client writes.
+
+The one app setting it can change is the list of folders that count as still unpacking.
+"""
 
 import json
 import re
@@ -7,11 +10,24 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from .disc import Review, StaleSelection, choices, is_dvd, movie, parse, require, season_map
+from .disc import (
+    Review,
+    StaleSelection,
+    choices,
+    is_dvd,
+    movie,
+    parse,
+    require,
+    season_map,
+    split_movie,
+)
 
 NOT_DISC = re.compile(
     r"(?i)\b(remux|x26[45]|xvid|divx|(bd|br|dvd)-?rip)\b|\.(mkv|mp4|m4v|avi|ts|m2ts|wmv)$"
 )
+
+# The apps import nothing below a folder that counts as still unpacking.
+DISC_FOLDERS = ("BDMV", "VIDEO_TS")
 
 
 def disc_guess(row):
@@ -48,12 +64,13 @@ class Arr:
             raise ValueError(f"Invalid {self.app} key file")
         self.http = urllib.request.build_opener(NoRedirect)
 
-    def api(self, endpoint, body=None, **params):
+    def api(self, endpoint, body=None, method=None, **params):
         url = self.url + endpoint + ("?" + urllib.parse.urlencode(params) if params else "")
         req = urllib.request.Request(
             url,
             headers={"X-Api-Key": self.key, "Content-Type": "application/json"},
             data=None if body is None else json.dumps(body).encode(),
+            method=method,
         )
         with self.http.open(req, timeout=self.timeout) as response:
             return json.load(response)
@@ -82,6 +99,21 @@ class Arr:
                 }
             require(q["pageSize"] > 0 and q["records"], "incomplete queue page")
             page += 1
+
+    def holding(self):
+        """Whether disc folders wait in the app's queue instead of being imported raw."""
+        folders = self.api("config/downloadclient").get("downloadClientWorkingFolders") or ""
+        return set(DISC_FOLDERS) <= set(folders.split("|"))
+
+    def hold(self, on):
+        config = self.api("config/downloadclient")
+        folders = (config.get("downloadClientWorkingFolders") or "").split("|")
+        folders = [name for name in folders if name and name not in DISC_FOLDERS]
+        if on:
+            folders += DISC_FOLDERS
+        # An empty name matches every folder and would stop all imports. Use the apps' default.
+        config["downloadClientWorkingFolders"] = "|".join(folders) or "_UNPACK_|_FAILED_"
+        self.api(f"config/downloadclient/{config['id']}", config, method="PUT")
 
     def raw_file(self, target, number):
         """The movie's current file if it is still this raw import and not, say, an upgrade."""
@@ -152,15 +184,25 @@ class Arr:
                     raise StaleSelection("library file changed since this decision")
                 return picks
             try:
-                require(len(discs) == 1, "multiple movie discs")
-                playlist = movie(discs[0], details["runtime"])
+                if len(discs) == 1:
+                    paths = [movie(discs[0], details["runtime"])]
+                else:
+                    paths = split_movie(discs, details["runtime"], root)
+                # Every disc numbers its clips from zero, so look on the one Radarr took it from.
+                source = raw and Path(raw["row"]["outputPath"]).name
                 require(
                     not raw
-                    or is_dvd(playlist)
-                    or raw["clip"] in {clip for clip, _, _ in parse(playlist)},
+                    or is_dvd(paths[0])
+                    or any(
+                        path.parents[2].name == source
+                        and raw["clip"] in {clip for clip, _, _ in parse(path)}
+                        for path in paths
+                    ),
                     "the raw import is not part of the matching playlist",
                 )
-                return [{**item, "playlist": str(playlist)}]
+                if len(paths) == 1:
+                    return [{**item, "playlist": str(paths[0])}]
+                return [{**item, "parts": [{"playlist": str(path)} for path in paths]}]
             except Review as error:
                 error.choices = choices([item], discs, details["runtime"])
                 raise

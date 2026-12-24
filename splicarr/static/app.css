@@ -574,6 +574,7 @@ footer .push {
 }
 dl {
   display: grid;
+  align-items: baseline;
   grid-template-columns: minmax(110px, 170px) 1fr;
   gap: 12px;
   margin: 0 0 28px;

@@ -3,6 +3,7 @@
 import json
 import os
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -29,6 +30,7 @@ class Settings:
     grace_seconds: int
     reserve: int
     library: tuple[Path, ...]
+    replace_raw: bool
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,7 @@ class Subtitles:
     bazarr_url: str
     bazarr_key_file: Path
     whisper_url: str
+    since: float = 0
 
 
 def path(key, default, values=os.environ):
@@ -68,6 +71,7 @@ def options(prefs):
         "POLL_SECONDS": "90",
         "GRACE_SECONDS": "120",
         "RESERVE_GIB": "20",
+        "REPLACE_RAW": "false",
     }
     for name in APPS:
         defaults.update(
@@ -102,16 +106,21 @@ def subtitles():
     if whisper and (urlsplit(whisper).scheme != "tcp" or not urlsplit(whisper).port):
         raise ValueError("WHISPER_URL must look like tcp://host:10300")
     key = path("BAZARR_KEY_FILE", "/keys/bazarr")
-    return Subtitles(library, mode == "fix", url, key, whisper)
+    since = os.getenv("SUBTITLES_SINCE", "").strip()
+    try:
+        moment = datetime.fromisoformat(since).timestamp() if since else 0
+    except ValueError:
+        raise ValueError("SUBTITLES_SINCE must be a date like 2026-12-31") from None
+    return Subtitles(library, mode == "fix", url, key, whisper, moment)
 
 
 def settings(prefs=None, *, allow_empty=False):
     if prefs is None:
         prefs = read_preferences()
     values = options(prefs)
-    mode = values["DRY_RUN"].lower()
-    if mode not in ("true", "false"):
-        raise ValueError("DRY_RUN must be true or false")
+    for key in ("DRY_RUN", "REPLACE_RAW"):
+        if values[key].lower() not in ("true", "false"):
+            raise ValueError(f"{key} must be true or false")
     downloads = path("DOWNLOADS", "/downloads")
     stage = path("STAGE", "/stage")
     state = path("STATE", "/state")
@@ -160,9 +169,10 @@ def settings(prefs=None, *, allow_empty=False):
         downloads,
         stage,
         state,
-        mode == "true",
+        values["DRY_RUN"].lower() == "true",
         number("POLL_SECONDS", 90, 10, values),
         number("GRACE_SECONDS", 120, values=values),
         number("RESERVE_GIB", 20, values=values) * 1024**3,
         tuple(Path(part) for part in os.getenv("LIBRARY", "/library").split(":") if part),
+        values["REPLACE_RAW"].lower() == "true",
     )
