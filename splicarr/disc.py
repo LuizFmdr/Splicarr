@@ -250,6 +250,7 @@ class Title(NamedTuple):
     tracks: str  # Titles can share their scenes and differ only in audio and subtitles.
     languages: dict  # Two-letter codes by stream ID.
     cells: list
+    pal: bool
 
 
 def skips_ahead(commands):
@@ -339,7 +340,8 @@ def read_title(playlist):
             )
         )
     tracks = cut_id(ifo(chain + 0x0C, 144))[:8]
-    return Title(title_set, tracks, stream_languages(ifo, chain), cells)
+    pal = ifo(0x200) >> 12 & 3 == 1
+    return Title(title_set, tracks, stream_languages(ifo, chain), cells, pal)
 
 
 def parse(path):
@@ -395,6 +397,17 @@ def titles(disc):
     return result
 
 
+def misses(path, seconds, runtime):
+    """Return how many seconds a cut is off the listed runtime, as it plays and at film speed.
+
+    PAL DVDs play most films at 25 instead of 24 frames per second. That takes 4% off.
+    """
+    plain = abs(seconds - runtime * 60)
+    if is_dvd(path) and read_title(path).pal:
+        return plain, abs(seconds * 25 / 24 - runtime * 60)
+    return plain, plain
+
+
 def choices(targets, discs, runtime=None):
     """List every distinct cut. Skip playlists that automatic matching cannot read."""
     found = []
@@ -416,7 +429,7 @@ def choices(targets, discs, runtime=None):
                     }
                 )
     if runtime:
-        found.sort(key=lambda cut: abs(cut["seconds"] - runtime * 60))
+        found.sort(key=lambda cut: min(misses(Path(cut["playlist"]), cut["seconds"], runtime)))
     return {"targets": targets, "playlists": found} if targets and found else None
 
 
@@ -426,11 +439,14 @@ def fits(seconds, runtime):
 
 def movie(disc, runtime):
     require(runtime and runtime > 0, "no reliable runtime")
-    matches = [
-        (items, path) for items, path in titles(disc).items() if fits(length(items), runtime)
-    ]
+    matches = []
+    for items, path in titles(disc).items():
+        seconds = length(items)
+        # Not every PAL film is sped up, so a cut may fit either way. If two do, the user decides.
+        if fits(seconds, runtime) or misses(path, seconds, runtime)[1] <= 180:
+            matches.append(path)
     require(len(matches) == 1, f"{len(matches)} distinct cuts match movie runtime")
-    return matches[0][1]
+    return matches[0]
 
 
 def split_movie(discs, runtime, root):
