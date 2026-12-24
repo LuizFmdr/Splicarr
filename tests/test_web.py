@@ -6,6 +6,7 @@ import threading
 import unittest
 from contextlib import redirect_stdout
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,8 @@ from splicarr.config import settings
 from splicarr.config import subtitles as subtitle_settings
 from splicarr.web import Server
 from splicarr.worker import ticket
+
+HOLDING = Arr.holding
 
 
 class WebTests(unittest.TestCase):
@@ -35,9 +38,10 @@ class WebTests(unittest.TestCase):
         ctx.start()
         self.addCleanup(ctx.stop)
         self.queue = {}
-        ctx = patch.object(Arr, "queue", lambda app: self.queue)
-        ctx.start()
-        self.addCleanup(ctx.stop)
+        for name, method in (("queue", lambda app: self.queue), ("holding", lambda app: False)):
+            ctx = patch.object(Arr, name, method)
+            ctx.start()
+            self.addCleanup(ctx.stop)
         self.wake = threading.Event()
         self.server = Server(("127.0.0.1", 0), "example-test-only", self.wake, {})
         self.addCleanup(self.server.server_close)
@@ -477,6 +481,98 @@ class InterfaceTests(WebTests):
             state = self.request("/api/state")
         self.assertEqual([j["label"] for j in state["jobs"]], ["Held"])
         self.assertEqual(state["polls"]["sonarr"]["error"], "TimeoutError")
+
+
+class HoldTests(WebTests):
+    """Disc folders wait in the app's queue while it takes them for still unpacking."""
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(Arr, "holding", HOLDING))
+        config = self.config = {"id": 7, "downloadClientWorkingFolders": "_UNPACK_|_FAILED_|_MINE_"}
+        self.saves = True
+        case = self
+
+        class App(BaseHTTPRequestHandler):
+            def answer(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(config).encode())
+
+            def do_GET(self):
+                case.assertEqual(self.path, "/api/v3/config/downloadclient")
+                self.answer()
+
+            def do_PUT(self):
+                case.assertEqual(self.path, "/api/v3/config/downloadclient/7")
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if case.saves:
+                    config.update(body)
+                self.answer()
+
+            def log_message(self, *args):
+                pass
+
+        self.fake = HTTPServer(("127.0.0.1", 0), App)
+        self.addCleanup(self.fake.server_close)
+        thread = threading.Thread(target=self.fake.serve_forever, args=(0.02,))
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.fake.shutdown)
+        url = f"http://127.0.0.1:{self.fake.server_port}"
+        changes = {"RADARR_URL": url, "RADARR_KEY": "test-only"}
+        self.request("/api/settings", {"revision": 0, "changes": changes})
+
+    def hold(self, on, expected=200):
+        return self.request("/api/hold", {"app": "radarr", "hold": on}, expected=expected)
+
+    def shown(self):
+        return self.request("/api/state")["polls"]["radarr"]["holding"]
+
+    def folders(self):
+        return self.config["downloadClientWorkingFolders"].split("|")
+
+    def test_hold_and_stop_keep_the_other_folders(self):
+        self.assertIs(self.shown(), False)
+        for _ in range(2):
+            self.assertIn("leaves disc folders", self.hold(True)["message"])
+            self.assertEqual(self.folders(), ["_UNPACK_", "_FAILED_", "_MINE_", "BDMV", "VIDEO_TS"])
+        self.assertIs(self.shown(), True)
+        for _ in range(2):
+            self.assertIn("by itself again", self.hold(False)["message"])
+            self.assertEqual(self.folders(), ["_UNPACK_", "_FAILED_", "_MINE_"])
+        self.assertIs(self.shown(), False)
+
+    def test_one_of_two_folders_does_not_count(self):
+        self.config["downloadClientWorkingFolders"] = "BDMV"
+        self.assertIs(self.shown(), False)
+        self.hold(True)
+        self.assertEqual(self.folders(), ["BDMV", "VIDEO_TS"])
+
+    def test_the_list_never_gets_an_empty_name(self):
+        # Every folder starts with an empty name, so the app would import nothing.
+        self.config["downloadClientWorkingFolders"] = "BDMV|VIDEO_TS"
+        self.hold(False)
+        self.assertEqual(self.folders(), ["_UNPACK_", "_FAILED_"])
+        self.config["downloadClientWorkingFolders"] = None
+        self.hold(True)
+        self.assertEqual(self.folders(), ["BDMV", "VIDEO_TS"])
+
+    def test_app_that_does_not_keep_the_change(self):
+        self.saves = False
+        self.assertIn("did not confirm", self.hold(True, expected=400)["error"])
+
+    def test_app_that_is_down(self):
+        with patch.object(Arr, "api", side_effect=TimeoutError):
+            self.assertIn("did not confirm", self.hold(True, expected=400)["error"])
+
+    def test_bad_requests_change_nothing(self):
+        before = dict(self.config)
+        for body in ({}, [], {"app": "radarr"}, {"app": "radarr", "hold": 1}, {"app": "sonarr", "hold": True}):
+            self.request("/api/hold", body, expected=400)
+        self.request("/api/hold", {"app": "radarr", "hold": True}, headers={}, expected=401)
+        self.request("/api/hold", {"app": "radarr", "hold": True}, headers={"Cookie": self.cookie}, expected=403)
+        self.assertEqual(self.config, before)
 
 
 class SubtitleTests(WebTests):

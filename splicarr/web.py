@@ -168,10 +168,8 @@ def seconds(span):
     return ((days * 24 + hours) * 60 + minutes) * 60 + rest
 
 
-def downloads(endpoint, cfg):
+def downloads(app, cfg):
     """List releases the worker has no record of yet. It can be busy with one disc for hours."""
-    app = Arr(endpoint)
-    app.timeout = 5
     groups = app.queue()
     base = load(cfg.state / (app.app + ".baseline.json"))[0]
     known = {file.stem for file in cfg.state.glob(app.app + "-*.json")}
@@ -179,7 +177,7 @@ def downloads(endpoint, cfg):
     for token, rows in groups.items():
         key, row = ticket(app.app, token), rows[0]
         guess = disc_guess(row)
-        if key in known or not guess or not reachable(rows, endpoint.downloads):
+        if key in known or not guess or not reachable(rows, app.endpoint.downloads):
             continue
         status, note = row.get("status"), row.get("errorMessage") or ""
         if completed(rows):
@@ -241,7 +239,10 @@ def snapshot(errors):
             "skipped": int(ok.read_text() or 0) if ok.exists() else 0,
         }
         try:
-            upcoming.extend(downloads(endpoint, cfg))
+            app = Arr(endpoint)
+            app.timeout = 5
+            upcoming.extend(downloads(app, cfg))
+            polls[endpoint.name]["holding"] = app.holding()
         except Exception as error:  # noqa: BLE001 - an unreachable app must not hide saved jobs
             polls[endpoint.name]["error"] = errors.get(endpoint.name) or type(error).__name__
     # Read jobs last. A release the worker picked up meanwhile then shows once, as its job.
@@ -322,6 +323,27 @@ def change(body, test=False):
     prefs["revision"] += 1
     save(folder / "settings.json", prefs)
     return {"message": "Saved. Changes apply at the next poll."}
+
+
+def hold(body):
+    """Have an app keep disc folders in its queue, or import them itself again."""
+    body = body if isinstance(body, dict) else {}
+    cfg = settings(allow_empty=True)
+    endpoint = next((a for a in cfg.apps if a.name == body.get("app")), None)
+    on = body.get("hold")
+    if not endpoint or not isinstance(on, bool):
+        raise ValueError("Choose a connected app.")
+    name = endpoint.name.capitalize()
+    try:
+        app = Arr(endpoint)
+        app.hold(on)
+        if app.holding() != on:
+            raise ValueError
+    except (OSError, HTTPException, KeyError, AttributeError, ValueError, TypeError):
+        raise ValueError(f"{name} did not confirm the change. Check the app and try again.") from None
+    if on:
+        return {"message": f"{name} now leaves disc folders to Splicarr."}
+    return {"message": f"{name} imports disc folders by itself again."}
 
 
 def act(body):
@@ -539,7 +561,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.login()
         if not self.authorized():
             return
-        if self.path not in ("/api/settings", "/api/test", "/api/jobs", "/api/subtitles"):
+        if self.path not in ("/api/settings", "/api/test", "/api/hold", "/api/jobs", "/api/subtitles"):
             return self.reply(404, {})
         if (
             self.headers.get("X-Splicarr") != "1"
@@ -553,6 +575,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if self.path == "/api/test":
                 result = change(body, test=True)
+            elif self.path == "/api/hold":
+                result = hold(body)
             elif self.path == "/api/subtitles":
                 result = undo_subtitle(body)
             else:

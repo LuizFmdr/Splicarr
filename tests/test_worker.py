@@ -132,6 +132,7 @@ class WorkerTests(WorkerCase):
     def test_invalid_configuration(self):
         for key, value in (
             ("DRY_RUN", "no"),
+            ("REPLACE_RAW", "yes"),
             ("RADARR_URL", "https://user@example.invalid"),
             ("STATE", str(self.cfg.downloads)),
             ("GRACE_SECONDS", "-1"),
