@@ -18,6 +18,7 @@ from .disc import (
     cut_id,
     discover,
     is_dvd,
+    other_discs,
     parse,
     playlists,
     require,
@@ -90,19 +91,33 @@ def plan(app, rows, cfg, picks=None, raw=None):
     require(discs or not picks, "disc left the download")
     if not discs:
         return []
-    items = app.plan(rows, discs, root, picks, raw)
-    offered = {path for disc in discs for path in playlists(disc)}
-    for item in items:
-        path = Path(item["playlist"])
+    others = []
+    if raw and not image and root.parent != cfg.downloads:
+        # Radarr's history names only the disc it imported from, not the whole release.
+        others = [d for folder in other_discs(root) for d in discover(folder.parent)]
+    try:
+        items = app.plan(rows, discs, root, picks, raw)
+    except Review:
+        if not others:
+            raise
+        items = app.plan(rows, discs + others, root.parent, picks, raw)
+    offered = {path for disc in discs + others for path in playlists(disc)}
+    for part in (part for item in items for part in parts(item)):
+        path = Path(part["playlist"])
         if path not in offered:
             raise StaleSelection("playlist left the download")
         cuts = parse(path)
         cut = cut_id(cuts)
-        if picks and item.get("cut") != cut:
+        if picks and part.get("cut") != cut:
             raise StaleSelection("chosen playlist changed")
         check_source(path, cuts)
-        item["cut"] = cut
+        part["cut"] = cut
     return items
+
+
+def parts(item):
+    """List what to join, in order. A film split across discs has parts, all else one playlist."""
+    return item.get("parts") or [item]
 
 
 def ticket(app, token):
@@ -178,11 +193,10 @@ def publish(app, job, item, cfg, persist, heartbeat):
             persist()
             discard(item, folder)
             return
-        source = Path(item["playlist"])
-        require(
-            source.is_relative_to(cfg.downloads) and source.resolve() == source, "source changed"
-        )
-        size, info, height = media.inspect(source, heartbeat)
+        source, *more = (Path(part["playlist"]) for part in parts(item))
+        for path in (source, *more):
+            require(path.is_relative_to(cfg.downloads) and path.resolve() == path, "source changed")
+        size, info, height = media.inspect(source, heartbeat, more)
         folder.mkdir(mode=0o750, exist_ok=True)
         kind = "DVD" if is_dvd(source) else "BluRay"
         output = folder / (item["name"] + f" - {height}p {kind} REMUX.mkv")
@@ -195,14 +209,14 @@ def publish(app, job, item, cfg, persist, heartbeat):
                 staged.st_size > 0 and staged.st_size == item.get("size", staged.st_size),
                 "staged file size changed",
             )
-            media.validate(source, output, info, heartbeat)
+            media.validate(source, output, info, heartbeat, more)
         else:
             if shutil.disk_usage(cfg.stage).free <= size * 1.15 + cfg.reserve:
                 raise Later("low staging space")
             job.pop("reason", None)
             item["sourceSize"] = size
             persist()
-            warnings = media.convert(source, output, info, heartbeat)
+            warnings = media.convert(source, output, info, heartbeat, more)
             staged = output.stat()
             item.update(output=str(output), warnings=warnings, size=staged.st_size)
             persist()
@@ -222,7 +236,7 @@ def publish(app, job, item, cfg, persist, heartbeat):
             # A second attempt may still owe the subtitles that went with the first.
             owed = [entry for entry in job.get("subtitles", []) if entry not in kept]
             job["subtitles"] = kept + owed
-        if cut_id(parse(source)) != item["cut"]:
+        if any(cut_id(parse(Path(part["playlist"]))) != part["cut"] for part in parts(item)):
             raise StaleSelection("playlist changed during remux")
         current = output.lstat()
         require(
@@ -322,7 +336,7 @@ def pending(job):
 
 
 def match(item):
-    keys = ("target", "episode", "playlist", "name", "cut", "replaces")
+    keys = ("target", "episode", "playlist", "parts", "name", "cut", "replaces")
     return {k: item[k] for k in keys if k in item}
 
 

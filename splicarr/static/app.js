@@ -221,13 +221,24 @@ const clock = (s) =>
   [s / 3600, (s / 60) % 60, s % 60].map((n) => String(Math.floor(n)).padStart(2, "0")).join(":");
 function picker(j) {
   const { names, playlists, picks } = j.choices;
+  // Only a film on several Blu-rays can be joined. It gets one field per disc.
+  const discs = new Set(playlists.map((p) => p.playlist.split("/BDMV/PLAYLIST/")[0]));
+  const joins = j.app === "radarr" && playlists[0].playlist.includes("/BDMV/PLAYLIST/");
+  const fields = names.flatMap((name) =>
+    Array.from({ length: joins ? discs.size : 1 }, (_, n) => [name, n]),
+  );
   return (
-    '<div class="detail"><strong>Choose playlists</strong><p>Compare the lengths with your disc. Titles left empty are not imported.</p></div>' +
-    names
+    '<div class="detail"><strong>Choose playlists</strong><p>Compare the lengths with your disc. Titles left empty are not imported.' +
+    (fields.length > names.length
+      ? " If the film is split across discs, choose its parts in the order they play. Otherwise choose only one playlist."
+      : "") +
+    "</p></div>" +
+    fields
       .map(
-        (name) =>
+        ([name, n]) =>
           '<label class="field"><span>' +
           esc(name) +
+          (n ? " · part " + (n + 1) : "") +
           '</span><select data-pick="' +
           esc(name) +
           '"><option value="">Not selected</option>' +
@@ -238,7 +249,7 @@ function picker(j) {
                 '<option value="' +
                 esc(p.playlist) +
                 '"' +
-                (picks[name] === p.playlist ? " selected" : "") +
+                ([].concat(picks[name] || [])[n] === p.playlist ? " selected" : "") +
                 ">" +
                 esc(clock(p.seconds) + " · " + file + " · " + disc.split("/").pop()) +
                 " · " +
@@ -260,14 +271,15 @@ async function act(j, button) {
   const picks = {};
   if (choosing) {
     for (const el of modal.querySelectorAll("[data-pick]"))
-      if (el.value) picks[el.dataset.pick] = el.value;
-    const used = Object.values(picks);
+      if (el.value) (picks[el.dataset.pick] ||= []).push(el.value);
+    const used = Object.values(picks).flat();
     if (!used.length || new Set(used).size < used.length) {
       $("#pick-result").textContent = used.length
-        ? "Choose a different playlist for each episode."
+        ? "Choose each playlist only once."
         : "Choose at least one playlist.";
       return;
     }
+    for (const title in picks) if (picks[title].length === 1) picks[title] = picks[title][0];
   }
   const replacing = name === "retry" && Boolean(j.replaces);
   if (
@@ -335,9 +347,10 @@ function detail(j) {
           (i) =>
             '<div class="detail"><strong>' +
             esc(i.name) +
-            "</strong><p>" +
-            esc(i.playlist) +
-            "</p>" +
+            "</strong>" +
+            (i.parts || [i.playlist])
+              .map((p, n) => "<p>" + (i.parts ? "Part " + (n + 1) + " · " : "") + esc(p) + "</p>")
+              .join("") +
             (i.output ? "<p>Staged path · " + esc(i.output) + "</p>" : "") +
             "<small>" +
             esc(i.done || (i.submitting ? "Check import" : "Pending")) +

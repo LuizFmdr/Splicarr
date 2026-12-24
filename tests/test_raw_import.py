@@ -349,6 +349,57 @@ class ReplacementTests(RawImportCase):
         self.assertEqual(self.clip.read_bytes(), bytes(192))
         self.assertEqual(other.read_bytes(), b"other")
 
+    def split(self, folder="Feature", names=("FEATURE D1", "FEATURE D2"), lengths=(3100, 2900)):
+        """Two discs with half of the film each. Radarr takes the stream of the first one."""
+        shutil.rmtree(self.bd)
+        found = []
+        for name, seconds in zip(names, lengths, strict=True):
+            bd = self.cfg.downloads / folder / name / "BDMV"
+            found.append(make_pl(bd, 1, (1, seconds)))
+            make_clip(bd, 1)
+        self.pl, self.clip = found[0], found[0].parents[1] / "STREAM/00001.m2ts"
+        self.poll()
+        event = self.import_raw()
+        path = Path("/incoming") / self.clip.relative_to(self.cfg.downloads)
+        event["data"]["droppedPath"] = str(path)
+        self.poll()
+        return found
+
+    def test_raw_import_of_one_half_is_replaced_by_the_whole_film(self):
+        halves = self.split()
+        self.assertEqual(self.job()["status"], "planned")
+        (item,) = self.job()["items"]
+        self.assertEqual([p["playlist"] for p in item["parts"]], list(map(str, halves)))
+        self.assertFalse(self.posts)
+        self.act("approve")
+        self.replaced()
+        self.assertEqual(self.convert.call_args.args[-1], halves[1:])
+
+    def test_half_whose_other_disc_is_not_part_of_the_release(self):
+        for folder, names in (
+            ("Feature", ("FEATURE D1", "OTHER D2")),
+            ("Feature", ("FEATURE", "FEATURE D2")),
+            # Folders right in the downloads path are separate downloads.
+            (".", ("FEATURE D1", "FEATURE D2")),
+        ):
+            with self.subTest(folder=folder, names=names):
+                self.split(folder, names)
+                self.held("0 distinct cuts")
+                (name,) = self.shown()["choices"]["names"]
+                self.assertEqual(name, "Feature (2001)")
+                self.assertEqual(len(self.shown()["choices"]["playlists"]), 1)
+                for name in names:
+                    shutil.rmtree(self.cfg.downloads / folder / name)
+                for file in self.cfg.state.iterdir():
+                    file.unlink()
+                self.bd.mkdir(parents=True)
+                self.history.clear()
+
+    def test_whole_film_next_to_a_bonus_disc_matches_as_before(self):
+        film, _ = self.split(lengths=(6000, 1800))
+        self.assertEqual(self.job()["status"], "planned")
+        self.assertEqual(self.job()["items"][0]["playlist"], str(film))
+
     def test_approval_given_in_a_dry_run_waits_for_live_mode(self):
         self.missed()
         web.act({**self.shown(), "action": "approve"})
