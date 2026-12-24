@@ -8,7 +8,7 @@ Each step depends on the one before it.
 
 1. Merge the template and the [publish workflow](.github/workflows/publish.yml) to `main`. Unraid and the store read the template and icon from that branch.
 2. Finish [Before the first image](#before-the-first-image) and the web server review under [Candidate verification](#candidate-verification).
-3. Push the first version tag, for example `git tag v0.1.0 && git push origin v0.1.0`. The workflow tests the image, pushes `0.1.0` and `beta`, and creates a prerelease with the list of Debian source packages.
+3. Push the first version tag, for example `git tag v0.1.0 && git push origin v0.1.0`. The workflow stops if the tagged commit is not on `main`. Otherwise it tests the image, pushes `0.1.0` and `beta`, and creates a prerelease with the list of Debian source packages.
 4. Run `docker logout ghcr.io && docker pull --platform linux/amd64 ghcr.io/luizfmdr/splicarr:beta`. If the pull is denied, change the package visibility to public on GitHub.
 5. Install from the template on Unraid with new state and staging directories and a free port. Complete the installation test under [Unraid Community Applications](#unraid-community-applications).
 6. Sign in at [New submission](https://ca.unraid.net/submit/new), add the repository URL, and run **Validate** and **Scan**. Fix the findings, then submit for moderation.
