@@ -18,6 +18,7 @@ from . import subtitles
 from .arr import Arr, disc_guess
 from .config import APPS, options, read_preferences, settings
 from .config import subtitles as subtitle_settings
+from .disc import is_dvd
 from .worker import (
     completed,
     reachable,
@@ -44,7 +45,15 @@ SESSION_SECONDS = 30 * 86400
 def shown(item):
     # Keep download IDs, raw queue fields and credentials off the wire.
     fields = ("name", "playlist", "output", "done", "command", "submitting", "warnings")
-    return {k: item[k] for k in fields if k in item}
+    result = {k: item[k] for k in fields if k in item}
+    if "parts" in item:
+        result["parts"] = picked(item)
+    return result
+
+
+def picked(item):
+    """Return the playlist of an item, or the list of them for a film split across discs."""
+    return item.get("playlist") or [part["playlist"] for part in item["parts"]]
 
 
 def load(file):
@@ -137,7 +146,7 @@ def jobs(cfg):
                     and {
                         "names": [t["name"] for t in choices["targets"]],
                         "playlists": choices["playlists"],
-                        "picks": {i["name"]: i["playlist"] for i in picks},
+                        "picks": {i["name"]: picked(i) for i in picks},
                     },
                 }
 
@@ -439,25 +448,37 @@ def decide(cfg, body):
 
 
 def chosen(record, picks):
-    """Turn {name: playlist} into plan items, using only what the worker offered."""
+    """Turn {name: playlist} into plan items, using only what the worker offered.
+
+    A film split across discs has a list of playlists, in the order to join them.
+    """
     offered = record.get("choices") or {"targets": [], "playlists": []}
+    films = {t["name"] for t in offered["targets"] if "episode" not in t}
     names = [t["name"] for t in offered["targets"]]
     playlists = {p["playlist"]: p.get("cut") for p in offered["playlists"]}
-    if (
-        not isinstance(picks, dict)
-        or not picks
-        or any(
-            name not in names or not isinstance(playlist, str) or not playlists.get(playlist)
-            for name, playlist in picks.items()
-        )
+    if not isinstance(picks, dict) or not picks or any(name not in names for name in picks):
+        raise ValueError("Choose a listed playlist.")
+    lists = {n: p if n in films and isinstance(p, list) else [p] for n, p in picks.items()}
+    used = [playlist for paths in lists.values() for playlist in paths]
+    if not all(lists.values()) or any(
+        not isinstance(playlist, str) or not playlists.get(playlist) for playlist in used
     ):
         raise ValueError("Choose a listed playlist.")
-    if len(set(picks.values())) != len(picks):
-        raise ValueError("Choose a different playlist for each episode.")
+    if len(set(used)) != len(used):
+        raise ValueError("Choose each playlist only once.")
+    for paths in lists.values():
+        if len(paths) > 1:
+            if any(is_dvd(Path(path)) for path in paths):
+                raise ValueError("DVD titles cannot be joined.")
+            if len({Path(path).parents[1] for path in paths}) != len(paths):
+                raise ValueError("Choose one playlist per disc.")
+
+    def source(paths):
+        found = [{"playlist": path, "cut": playlists[path]} for path in paths]
+        return found[0] if len(found) == 1 else {"parts": found}
+
     return [
-        {**t, "playlist": picks[t["name"]], "cut": playlists[picks[t["name"]]]}
-        for t in offered["targets"]
-        if t["name"] in picks
+        {**t, **source(lists[t["name"]])} for t in offered["targets"] if t["name"] in lists
     ]
 
 

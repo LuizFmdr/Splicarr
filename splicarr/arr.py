@@ -10,7 +10,17 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from .disc import Review, StaleSelection, choices, is_dvd, movie, parse, require, season_map
+from .disc import (
+    Review,
+    StaleSelection,
+    choices,
+    is_dvd,
+    movie,
+    parse,
+    require,
+    season_map,
+    split_movie,
+)
 
 NOT_DISC = re.compile(
     r"(?i)\b(remux|x26[45]|xvid|divx|(bd|br|dvd)-?rip)\b|\.(mkv|mp4|m4v|avi|ts|m2ts|wmv)$"
@@ -174,15 +184,25 @@ class Arr:
                     raise StaleSelection("library file changed since this decision")
                 return picks
             try:
-                require(len(discs) == 1, "multiple movie discs")
-                playlist = movie(discs[0], details["runtime"])
+                if len(discs) == 1:
+                    paths = [movie(discs[0], details["runtime"])]
+                else:
+                    paths = split_movie(discs, details["runtime"], root)
+                # Every disc numbers its clips from zero, so look on the one Radarr took it from.
+                source = raw and Path(raw["row"]["outputPath"]).name
                 require(
                     not raw
-                    or is_dvd(playlist)
-                    or raw["clip"] in {clip for clip, _, _ in parse(playlist)},
+                    or is_dvd(paths[0])
+                    or any(
+                        path.parents[2].name == source
+                        and raw["clip"] in {clip for clip, _, _ in parse(path)}
+                        for path in paths
+                    ),
                     "the raw import is not part of the matching playlist",
                 )
-                return [{**item, "playlist": str(playlist)}]
+                if len(paths) == 1:
+                    return [{**item, "playlist": str(paths[0])}]
+                return [{**item, "parts": [{"playlist": str(path)} for path in paths]}]
             except Review as error:
                 error.choices = choices([item], discs, details["runtime"])
                 raise

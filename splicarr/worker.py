@@ -18,6 +18,7 @@ from .disc import (
     cut_id,
     discover,
     is_dvd,
+    other_discs,
     parse,
     playlists,
     require,
@@ -90,19 +91,56 @@ def plan(app, rows, cfg, picks=None, raw=None):
     require(discs or not picks, "disc left the download")
     if not discs:
         return []
-    items = app.plan(rows, discs, root, picks, raw)
+    try:
+        items = app.plan(rows, discs, root, picks, raw)
+    except Review:
+        others = rest_of_release(app, raw, root, cfg) if raw and not image else []
+        if not others:
+            raise
+        discs += others
+        items = app.plan(rows, discs, root.parent, picks, raw)
+    else:
+        chosen = [Path(part["playlist"]) for item in items for part in parts(item)]
+        if raw and not all(path.is_relative_to(root) for path in chosen):
+            discs += rest_of_release(app, raw, root, cfg)
     offered = {path for disc in discs for path in playlists(disc)}
-    for item in items:
-        path = Path(item["playlist"])
+    for part in (part for item in items for part in parts(item)):
+        path = Path(part["playlist"])
         if path not in offered:
             raise StaleSelection("playlist left the download")
         cuts = parse(path)
         cut = cut_id(cuts)
-        if picks and item.get("cut") != cut:
+        if picks and part.get("cut") != cut:
             raise StaleSelection("chosen playlist changed")
         check_source(path, cuts)
-        item["cut"] = cut
+        part["cut"] = cut
     return items
+
+
+def rest_of_release(app, raw, root, cfg):
+    """Find the other discs of a raw import. Radarr's history names only the one it took."""
+    if root.parent == cfg.downloads:
+        return []
+    disc = Path(raw["row"]["outputPath"])
+    queued = [row.get("outputPath") or "/" for rows in app.queue().values() for row in rows]
+    # A download that holds only one of two discs shows that they do not belong together.
+    folders = [
+        folder
+        for folder in other_discs(root)
+        if all(
+            disc.is_relative_to(path) == disc.with_name(folder.name).is_relative_to(path)
+            for path in queued
+        )
+    ]
+    try:
+        return [found for folder in folders for found in discover(folder)]
+    except Review:
+        return []  # The disc that Radarr took can still be handled without them.
+
+
+def parts(item):
+    """List what to join, in order. A film split across discs has parts, all else one playlist."""
+    return item.get("parts") or [item]
 
 
 def ticket(app, token):
@@ -178,11 +216,10 @@ def publish(app, job, item, cfg, persist, heartbeat):
             persist()
             discard(item, folder)
             return
-        source = Path(item["playlist"])
-        require(
-            source.is_relative_to(cfg.downloads) and source.resolve() == source, "source changed"
-        )
-        size, info, height = media.inspect(source, heartbeat)
+        source, *more = (Path(part["playlist"]) for part in parts(item))
+        for path in (source, *more):
+            require(path.is_relative_to(cfg.downloads) and path.resolve() == path, "source changed")
+        size, info, height = media.inspect(source, heartbeat, more)
         folder.mkdir(mode=0o750, exist_ok=True)
         kind = "DVD" if is_dvd(source) else "BluRay"
         output = folder / (item["name"] + f" - {height}p {kind} REMUX.mkv")
@@ -195,14 +232,14 @@ def publish(app, job, item, cfg, persist, heartbeat):
                 staged.st_size > 0 and staged.st_size == item.get("size", staged.st_size),
                 "staged file size changed",
             )
-            media.validate(source, output, info, heartbeat)
+            media.validate(source, output, info, heartbeat, more)
         else:
             if shutil.disk_usage(cfg.stage).free <= size * 1.15 + cfg.reserve:
                 raise Later("low staging space")
             job.pop("reason", None)
             item["sourceSize"] = size
             persist()
-            warnings = media.convert(source, output, info, heartbeat)
+            warnings = media.convert(source, output, info, heartbeat, more)
             staged = output.stat()
             item.update(output=str(output), warnings=warnings, size=staged.st_size)
             persist()
@@ -222,7 +259,7 @@ def publish(app, job, item, cfg, persist, heartbeat):
             # A second attempt may still owe the subtitles that went with the first.
             owed = [entry for entry in job.get("subtitles", []) if entry not in kept]
             job["subtitles"] = kept + owed
-        if cut_id(parse(source)) != item["cut"]:
+        if any(cut_id(parse(Path(part["playlist"]))) != part["cut"] for part in parts(item)):
             raise StaleSelection("playlist changed during remux")
         current = output.lstat()
         require(
@@ -322,7 +359,7 @@ def pending(job):
 
 
 def match(item):
-    keys = ("target", "episode", "playlist", "name", "cut", "replaces")
+    keys = ("target", "episode", "playlist", "parts", "name", "cut", "replaces")
     return {k: item[k] for k in keys if k in item}
 
 
