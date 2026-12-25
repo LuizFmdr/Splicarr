@@ -247,6 +247,59 @@ class MovieChoiceTests(WorkerCase):
         self.poll()
         self.completed(2)
 
+    def test_first_movie_got_a_file_before_the_retry_follows_radarr(self):
+        self.during_remux(lambda: self.row.update(movieId=2))
+        self.held("another movie")
+        self.film.update(hasFile=True, movieFile={"id": 7, "path": "/films/x.mkv", "size": 1})
+        web.act({**self.shown(), "action": "retry"})
+        self.poll()
+        self.completed(2)
+
+    def test_file_and_another_match_during_the_remux(self):
+        file = {"id": 7, "path": "/films/x.mkv", "size": 1}
+
+        def outage():
+            self.film.update(hasFile=True, movieFile=file)
+            self.row.update(movieId=2)
+            raise TimeoutError
+
+        self.during_remux(outage)
+        self.poll()
+        self.held("another movie")
+
+    def test_movie_renamed(self):
+        for when in ("before", "during"):
+            with self.subTest(when=when):
+                self.film["title"] = "Feature"
+                rename = lambda: self.film.update(title="Replacement")  # noqa: E731
+                if when == "during":
+                    web.act({**self.shown(), "action": "retry"})
+                    self.poll()
+                    self.held(UNMATCHED)
+                    self.convert.side_effect = lambda *a: (rename(), self.write_video(*a))[1]
+                    self.choose(movie=1)
+                else:
+                    self.start()
+                    self.choose(movie=1)
+                    rename()
+                self.poll()
+                self.held("renamed")
+
+    def test_queued_movie_shows_no_playlist_of_an_earlier_choice(self):
+        make_pl(self.bd, 2, (2, 5999))
+        make_clip(self.bd, 2)
+        self.start()
+        self.choose(movie=1)
+        self.poll()
+        self.convert.side_effect = worker.Review("unsupported stream")
+        self.choose(picks={"Feature (2001)": str(self.pl)})
+        self.poll()
+        self.held("unsupported stream")
+        self.assertTrue(self.shown()["choices"]["picks"])
+        self.choose(movie=2)
+        self.choose(movie=1)
+        self.assertEqual(self.shown()["choices"]["picks"], {})
+
     def test_movie_deleted_before_the_remux(self):
         self.start()
         self.choose(movie=1)

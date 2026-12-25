@@ -10,6 +10,7 @@ from functools import partial
 from pathlib import Path
 
 from . import media, sidecars
+from .arr import named
 from .disc import (
     Gone,
     Later,
@@ -297,6 +298,8 @@ def check_queue(app, job, rows):
         target = job["movie"]["target"]
         if {row.get("movieId") or target for row in rows} != {target}:
             raise StaleSelection("Radarr now matches this release to another movie")
+        if named(app.film(target)) != job["movie"]["name"]:
+            raise StaleSelection("the chosen movie was renamed in Radarr")
         # The user chose while there was no match. The same match from Radarr is no change.
         rows = [{**row, "movieId": None} if row.get("movieId") else row for row in rows]
     if identity(rows, app) != job["identity"]:
@@ -394,7 +397,10 @@ def process(app, job, rows, cfg, persist, heartbeat):
     folder = cfg.stage / job["id"]
     raw = job.get("raw")
     chosen = job.get("movie")
-    movie = raw["row"]["movieId"] if raw else chosen and chosen["target"]
+    movie = raw and raw["row"]["movieId"]
+    if not raw and (chosen or job.get("replan")):
+        matched = next((row["movieId"] for row in rows if row.get("movieId")), None)
+        movie = matched or chosen and chosen["target"]
     if raw and "picks" not in job:
         # A new plan covers the file as it is now, also with an MKV that is already staged.
         raw["file"] = app.raw_file(movie, raw["file"]["id"]) or raw["file"]

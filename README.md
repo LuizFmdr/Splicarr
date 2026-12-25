@@ -185,7 +185,8 @@ Radarr sometimes cannot tell which movie a release belongs to, for example when 
 - The list has every movie in Radarr that has no file. Movies come first when their runtime fits a long cut on the disc, or the longest cuts of several discs together. Within that, titles that appear in the release name lead. This only sorts the list. Many films have the same length, so nothing is selected or imported until you choose.
 - If the movie is missing from the list, add it in Radarr and use **Retry**.
 - From then on Splicarr treats the disc as if Radarr had matched it. If one playlist fits, the remux and the import start without another question. If not, choose the playlist next. The movie can still be changed there.
-- Splicarr checks the choice again before the remux and before the import, also after a restart. If Radarr matches the release to the same movie in the meantime, nothing changes. If Radarr matches it to another movie, or the chosen movie got a file, was renamed or was deleted, the job goes back to review. **Retry** then follows Radarr's match, or shows the list again if there is none.
+- Splicarr checks the choice again before the remux and before the import, also after a restart. If Radarr matches the release to the same movie in the meantime, nothing changes. If Radarr matches it to another movie, or the chosen movie was renamed or deleted, the job goes back to review. **Retry** then follows Radarr's match, or shows the list again if there is none.
+- If the chosen movie gets a file from elsewhere, that file stays. The job goes to review, or ends as `already present` when the remux was already planned.
 - Sonarr releases without a series cannot be fixed this way, because the season and the episodes are unknown too. Rename the download so that Sonarr recognizes it, or import it by hand in Sonarr.
 
 ### Keep raw discs out of the library

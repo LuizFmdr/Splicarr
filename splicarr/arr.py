@@ -224,8 +224,6 @@ class Arr:
         if not self.tv:
             details = self.film(target)
             item = {"target": target, "name": named(details)}
-            if chosen and chosen["name"] != item["name"]:
-                raise StaleSelection("movie changed")
             if chosen and not without_file(details):
                 raise StaleSelection("the chosen movie already has a file")
             require(raw or without_file(details), "existing movie protected")

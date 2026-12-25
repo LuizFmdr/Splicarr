@@ -125,7 +125,8 @@ def jobs(cfg):
                 if request:
                     pending.pop(key)
                 choices = job.get("choices") if job["status"] == "review" else None
-                picks = request.get("items") or job.get("picks") or []
+                choosing = request.get("action") == "choose"
+                picks = (request.get("items") if choosing else job.get("picks")) or []
                 movie = request.get("movie") or job.get("movie") or {}
                 # The titles on offer belong to the movie of the last check.
                 same = movie.get("target") == (job.get("movie") or {}).get("target")
