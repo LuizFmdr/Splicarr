@@ -277,17 +277,22 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual([s.read_text() for s in subs], ["weak", "lost", "bad"])
 
     def test_whisper_settles_what_speech_cannot(self):
-        for n, text in enumerate(("right", "late", "alien"), 1):
+        for n, text in enumerate(("right", "late", "alien", "loose"), 1):
             self.add(f"E{n}", text)
         answers = {
             b"right": ("ok", None, ""),
             b"late": ("off", b"moved", "by transcript"),
             b"alien": ("wrong", None, ""),
+            b"loose": ("held", None, "no sure place"),
         }
         with patch.object(subtitles, "by_words", lambda v, s, data, *_: answers[data]):
             work = Checker(self.state, fix=True, whisper="tcp://x:1")
             work.folder(self.season)
-        self.assertEqual(self.rows(work), {"E1": "ok", "E2": "fixed", "E3": "unmatched"})
+        self.assertEqual(
+            self.rows(work), {"E1": "ok", "E2": "fixed", "E3": "unmatched", "E4": "held"}
+        )
+        self.assertEqual(work.row(self.season / "E4.en.srt")[4], "no sure place")
+        self.assertEqual((self.season / "E4.en.srt").read_text(), "loose")
         self.assertEqual((self.season / "E2.en.srt").read_text(), "moved")
         self.assertEqual(work.backup(self.season / "E2.en.srt").read_text(), "late")
 
@@ -671,8 +676,9 @@ class TranscriptTests(unittest.TestCase):
             for a, b in spans
         ]
 
-    def ask(self, data, spoken="eng", tag="en", others=()):
-        spans = [(s, s + 1500) for s, _ in self.heard]
+    def ask(self, data, spoken="eng", tag="en", others=(), missed=()):
+        """LAPSE finds no speech in the missed lines, although they are said."""
+        spans = [(s, s + 1500) for n, (s, _) in enumerate(self.heard) if n not in missed]
         with (
             patch.object(subtitles, "speech_in", return_value=spans),
             patch.object(transcript, "track", return_value=(1, spoken)),
@@ -735,18 +741,44 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(status, "off")
         self.check_places(moved, range(110))
         self.assertIn("110 of 130 lines fit", detail)
+        self.assertIn("20 lines dropped", detail)
         self.assertIn("15 s of speech without a line", detail)
 
-    def test_a_segment_missing_in_the_middle_is_not_squeezed_in(self):
+    def with_a_segment_too_many(self, late=0):
+        """The video never shows 12 lines in the middle. The last 50 lines can be late."""
         extra = [f"zz{n} yy{n} xx{n} ww{n}" for n in range(12)]
-        late = [s + 48000 for s in self.starts[60:]]
         between = [240000 + 4000 * n for n in range(12)]
-        data = self.subtitle(
-            self.starts[:60] + between + late, self.lines[:60] + extra + self.lines[60:]
+        after = [s + 48000 + late * (n >= 10) for n, s in enumerate(self.starts[60:])]
+        return self.subtitle(
+            self.starts[:60] + between + after, self.lines[:60] + extra + self.lines[60:]
         )
-        status, moved, _ = self.ask(data)
+
+    def test_a_segment_missing_in_the_middle_is_not_squeezed_in(self):
+        status, moved, _ = self.ask(self.with_a_segment_too_many())
         self.assertEqual(status, "off")
         self.check_places(moved, range(120))
+
+    def test_lines_stay_where_no_speech_was_found(self):
+        # At the start, in the middle and up to the end, but the segment too many still goes.
+        missed = {*range(15), *range(30, 40), *range(90, 120)}
+        status, moved, detail = self.ask(self.with_a_segment_too_many(), missed=missed)
+        self.assertEqual(status, "off")
+        self.check_places(moved, range(120))
+        self.assertIn("120 of 132 lines fit", detail)
+        self.assertRegex(detail, r"\d+ placed by the lines around them, 12 lines dropped")
+
+    def test_nothing_changes_when_too_many_lines_have_no_sure_place(self):
+        data = self.with_a_segment_too_many(late=3000)
+        data = retime(data, [(a + 5000, b + 5000) for a, b in cues(data)])
+        status, moved, detail = self.ask(data, missed=range(70, 120))
+        self.assertEqual((status, moved), ("held", None))
+        self.assertRegex(detail, r"no sure place for \d+ of 132 lines, left as it is")
+
+    def test_lines_that_overlap_their_neighbors_stay(self):
+        times = [(3000 * n, 3000 * n + 4000) for n in range(20)]
+        placed = {n: (a + 2000, b + 2000) for n, (a, b) in enumerate(times) if n not in (7, 19)}
+        added = transcript.fill(times, placed, 62000)
+        self.assertEqual(added, {7: (23000, 27000), 19: (59000, 63000)})
 
     def test_right_lines_are_cut_out_of_another_subtitle(self):
         # Each subtitle covers three cartoons, and this video is the second one of the other.

@@ -7,6 +7,7 @@ import re
 import socket
 import statistics
 import subprocess
+from itertools import pairwise
 from urllib.parse import urlsplit
 
 RATE = 32000  # bytes per second of 16 kHz mono 16-bit sound
@@ -250,6 +251,33 @@ def arrange(times, cues, heard):
                 placed[cue] = start, end
                 break
     return placed
+
+
+def fill(times, placed, length):
+    """Give the cues that arrange left out a place, wherever the video has room for them.
+
+    Speech that LAPSE did not find is never heard, so a cue without a place can still be said.
+    Cues of another video have no room: the ones around them follow each other, or the video
+    starts or ends there. Returns only the cues that were added.
+    """
+    added, starts = {}, [start for start, _ in placed.values()]
+    for before, after in pairwise([-1, *sorted(placed), len(times)]):
+        near = [cue for cue in (before, after) if cue in placed]
+        first, last = max(before, 0), min(after, len(times) - 1)
+        span = times[last][0] - times[first][0]
+        # The next line in the video can be from anywhere in the subtitle.
+        end = placed[after][0] if after in placed else length
+        opens = placed[before][0] if before in placed else max([0, *(s for s in starts if s < end)])
+        closes = min([end, *(s for s in starts if s > opens)])
+        if span - (closes - opens) > max(REACH, span / 2):
+            continue
+        moves = [placed[cue][0] - times[cue][0] for cue in near]
+        for cue in range(before + 1, after):
+            # Where the move changes in between, it changes bit by bit.
+            way = (times[cue][0] - times[first][0]) / max(1, span)
+            move = round(moves[0] + (moves[-1] - moves[0]) * way)
+            added[cue] = tuple(time + move for time in times[cue])
+    return added
 
 
 def said_when_shown(server, sound, lines, language, shift=0):

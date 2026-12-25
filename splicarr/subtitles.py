@@ -36,6 +36,9 @@ SURE = 0.8  # share of lines that must land within half a second to trust a tran
 # Share of heard phrases that a subtitle holds, in any order, to be the text of a video. In a
 # show of short cartoons the right file had 0.5 to 0.9 and every other one less than 0.2.
 KNOWN = 0.35
+# Share of lines that may get their place from the lines around them without another listen.
+# These are the lines that Whisper hears badly, so a few of them prove nothing either way.
+GUESSED = 0.25
 RESCAN = 600  # seconds between looks for new files
 PUT_BACK = ", original put back"  # in the detail of a file for as long as it is that copy
 STAMP = re.compile(rb"(\d{1,3}):(\d\d):(\d\d)[,.](\d{3})")
@@ -285,6 +288,8 @@ def by_words(video, sub, data, state, server, others=()):
     moved, still, detail = by_segments(server, sound, tag, spans, heard, data)
     if still:
         return "ok", None, ""
+    if moved is None and detail:
+        return "held", None, detail
     if moved is None or not better(server, sound, tag, data, moved):
         return "unsure", None, ""
     return "off", moved, detail
@@ -307,8 +312,9 @@ def better(server, sound, tag, old, new):
 def by_segments(server, sound, tag, spans, heard, data):
     """Move the segments of a subtitle to where they are said, and leave the others out.
 
-    Returns the new subtitle, whether its lines were in place already, and a description.
-    There is no new subtitle unless the words are heard while they are shown.
+    Only lines that the video has no room for are left out. Returns the new subtitle, whether
+    its lines were in place already, and a description. There is no new subtitle unless the
+    words are heard while they are shown. A description alone says why there is none.
     """
     times, lines = cues(data), said_lines(data)
     stretches = [(*span, text) for span, (_, text) in zip(spans, heard, strict=True)]
@@ -318,6 +324,13 @@ def by_segments(server, sound, tag, spans, heard, data):
     if share < 0.5:
         return None, False, ""
     length = len(sound) * 1000 // transcript.RATE
+    added = transcript.fill(times, placed, length)
+    if len(added) > GUESSED * len(times):
+        shown = [(*added[cue], lines[cue][1]) for cue in sorted(added)]
+        if transcript.said_when_shown(server, sound, shown, tag, shift) < 0.5:
+            detail = f"no sure place for {len(added)} of {len(times)} lines, left as it is"
+            return None, False, detail
+    placed |= added
     placed = {
         cue: (start + shift, end + shift)
         for cue, (start, end) in placed.items()
@@ -333,6 +346,10 @@ def by_segments(server, sound, tag, spans, heard, data):
         if len(text) >= 3 and not any(s < end and e > start for s, e in placed.values())
     )
     detail = f"{len(order)} of {len(times)} lines fit, {share:.0%} of their words heard on time"
+    if guessed := sum(cue in added for cue in order):
+        detail += f", {guessed} placed by the lines around them"
+    if len(order) < len(times):
+        detail += f", {len(times) - len(order)} lines dropped"
     if silent >= 1000:
         detail += f", {silent // 1000} s of speech without a line"
     return moved, still, detail
