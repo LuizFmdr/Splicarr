@@ -190,6 +190,21 @@ class MovieChoiceTests(WorkerCase):
         self.poll()
         self.completed(1)
 
+    def test_radarr_names_another_movie_while_the_job_is_held(self):
+        """Retry must say so before it follows Radarr instead of the user."""
+        self.convert.side_effect = worker.Review("unsupported stream")
+        self.start()
+        self.choose(movie=1)
+        self.poll()
+        self.convert.side_effect = self.write_video
+        self.row.update(movieId=2)
+        web.act({**self.shown(), "action": "retry"})
+        self.poll()
+        self.held("another movie")
+        web.act({**self.shown(), "action": "retry"})
+        self.poll()
+        self.completed(2)
+
     def test_radarr_names_another_movie_before_the_remux(self):
         self.start()
         self.choose(movie=1)

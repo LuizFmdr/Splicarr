@@ -506,8 +506,10 @@ def activate(app, job, rows, request):
             job["approved"] = request["items"]
     elif rows and not job.get("picks"):
         job["identity"] = identity(rows, app)
-        if any(row.get("movieId") for row in rows):
-            job.pop("movie", None)  # Radarr has a match of its own now.
+        if "movie" in job and {row.get("movieId") for row in rows} == {job["movie"]["target"]}:
+            # Radarr agrees by now, so there is nothing left to choose.
+            del job["movie"]
+            job.pop("choices", None)
     job.update(status="active", replan=True, lastRequestId=request_id(request))
 
 
