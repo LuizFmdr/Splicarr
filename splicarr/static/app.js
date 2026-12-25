@@ -180,7 +180,7 @@ function popup(title, body, actions = "") {
 const actions = {
   approve: ["check", "Approve", "Approved", "approval"],
   retry: ["refresh", "Retry", "Retry queued", "retry"],
-  choose: ["check", "Choose", "Chosen", "playlist choice"],
+  choose: ["check", "Choose", "Chosen", "choice"],
 };
 function actionButton(j, name, ico, label, spoken = label) {
   return (
@@ -219,7 +219,76 @@ function pending(j) {
 }
 const clock = (s) =>
   [s / 3600, (s / 60) % 60, s % 60].map((n) => String(Math.floor(n)).padStart(2, "0")).join(":");
+function movieOptions(j, query, value) {
+  const { movies } = j.choices;
+  const group = (label, fits) => {
+    const list = movies.filter(
+      (m) => m.fits === fits && m.name.toLowerCase().includes(query.trim().toLowerCase()),
+    );
+    return list.length
+      ? '<optgroup label="' +
+          label +
+          '">' +
+          list
+            .map(
+              (m) =>
+                '<option value="' +
+                m.target +
+                '"' +
+                (m.target === value ? " selected" : "") +
+                ">" +
+                esc(m.name + " · " + (m.runtime ? m.runtime + " min" : "no runtime")) +
+                "</option>",
+            )
+            .join("") +
+          "</optgroup>"
+      : "";
+  };
+  return (
+    '<option value="">Not selected</option>' +
+    group("Runtime fits this disc", true) +
+    group("Other movies without a file", false)
+  );
+}
+function moviePicker(j) {
+  return (
+    '<div class="detail"><strong>Choose the movie</strong><p>' +
+    (j.choices.movies.length
+      ? "These are the movies in Radarr that have no file. Check the title and year, because several films can have the same length. "
+      : "Every movie in Radarr has a file. ") +
+    "If the movie is missing here, add it in Radarr" +
+    (j.preview ? "." : " and use Retry.") +
+    "</p></div>" +
+    (j.choices.movies.length
+      ? '<label class="field"><span>Search</span><input type="search" id="movie-search" placeholder="Part of the title"></label>' +
+        '<label class="field"><span>Movie</span><select id="movie">' +
+        movieOptions(j, "", j.choices.movie) +
+        "</select></label>"
+      : "")
+  );
+}
 function picker(j) {
+  return (
+    (j.choices.movies ? moviePicker(j) : "") +
+    (j.choices.names.length ? playlistPicker(j) : "") +
+    '<p id="pick-result" class="warn" role="status"></p>'
+  );
+}
+// The playlists on offer belong to the movie that is already chosen.
+function watchMovie(j) {
+  const select = $("#movie"),
+    find = $("#movie-search");
+  if (!select) return;
+  select.onchange = () => {
+    for (const el of modal.querySelectorAll("[data-pick]"))
+      el.disabled = Number(select.value) !== j.choices.movie;
+  };
+  find.oninput = () => {
+    select.innerHTML = movieOptions(j, find.value, Number(select.value));
+    select.onchange();
+  };
+}
+function playlistPicker(j) {
   const { names, playlists, picks } = j.choices;
   // Only a film on several Blu-rays can be joined. It gets one field per disc.
   const discs = new Set(playlists.map((p) => p.playlist.split("/BDMV/PLAYLIST/")[0]));
@@ -261,22 +330,29 @@ function picker(j) {
             .join("") +
           "</select></label>",
       )
-      .join("") +
-    '<p id="pick-result" class="warn" role="status"></p>'
+      .join("")
   );
 }
 async function act(j, button) {
   const name = button.dataset.act;
   const choosing = name === "choose";
   const picks = {};
-  if (choosing) {
+  const selected = Number($("#movie")?.value) || null;
+  const movie = choosing && selected !== j.choices.movie ? selected : null;
+  if (choosing && j.choices.movies && !selected) {
+    $("#pick-result").textContent = "Choose a movie.";
+    return;
+  }
+  if (choosing && !movie) {
     for (const el of modal.querySelectorAll("[data-pick]"))
       if (el.value) (picks[el.dataset.pick] ||= []).push(el.value);
     const used = Object.values(picks).flat();
     if (!used.length || new Set(used).size < used.length) {
       $("#pick-result").textContent = used.length
         ? "Choose each playlist only once."
-        : "Choose at least one playlist.";
+        : j.choices.names.length
+          ? "Choose at least one playlist."
+          : "This movie is already chosen.";
       return;
     }
     for (const title in picks) if (picks[title].length === 1) picks[title] = picks[title][0];
@@ -301,7 +377,7 @@ async function act(j, button) {
         : {
             revision: j.revision,
             items: j.items,
-            ...(choosing && { picks, requestId: j.requestId }),
+            ...(choosing && { ...(movie ? { movie } : { picks }), requestId: j.requestId }),
             ...(replacing && { replace: true }),
           }),
     });
@@ -376,9 +452,12 @@ function detail(j) {
             : ""),
     '<span class="push"></span><button class="btn" data-close>Close</button>' +
       action(j) +
-      (picking ? actionButton(j, "choose", "check", j.request ? "Update Choice" : "Choose") : ""),
+      (picking && (j.choices.names.length || j.choices.movies.length)
+        ? actionButton(j, "choose", "check", j.request ? "Update Choice" : "Choose")
+        : ""),
   );
   modal.querySelectorAll("[data-act]").forEach((el) => (el.onclick = () => act(j, el)));
+  if (picking) watchMovie(j);
 }
 // Listed in the order the queue shows them: what the worker handles next comes first.
 const badges = {
