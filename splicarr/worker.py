@@ -10,7 +10,9 @@ from functools import partial
 from pathlib import Path
 
 from . import media, sidecars
+from .arr import named
 from .disc import (
+    Gone,
     Later,
     Review,
     StaleSelection,
@@ -25,6 +27,8 @@ from .disc import (
 )
 
 PATIENCE = 24 * 3600
+# What the user picked for a job, and what there was to pick from.
+DECISION = ("movie", "picks", "choices")
 
 # The server and the sole worker share a process. Serialize taking a decision with Undo.
 request_lock = threading.Lock()
@@ -83,7 +87,7 @@ def locate(rows, remote, local):
     return mapped
 
 
-def plan(app, rows, cfg, picks=None, raw=None):
+def plan(app, rows, cfg, picks=None, raw=None, chosen=None):
     root = locate(rows, app.endpoint.downloads, cfg.downloads)
     image = root.suffix.lower() == ".iso"
     require(not (image and root.is_symlink()), "linked ISO image")
@@ -92,7 +96,7 @@ def plan(app, rows, cfg, picks=None, raw=None):
     if not discs:
         return []
     try:
-        items = app.plan(rows, discs, root, picks, raw)
+        items = app.plan(rows, discs, root, picks, raw, chosen)
     except Review:
         others = rest_of_release(app, raw, root, cfg) if raw and not image else []
         if not others:
@@ -290,6 +294,14 @@ def check_queue(app, job, rows):
     """The app's queue is empty after a restart. A different release never changes back."""
     if not ready(rows):
         raise Later("waiting for the release in the app's queue")
+    if "movie" in job:
+        target = job["movie"]["target"]
+        if {row.get("movieId") or target for row in rows} != {target}:
+            raise StaleSelection("Radarr now matches this release to another movie")
+        if named(app.film(target)) != job["movie"]["name"]:
+            raise StaleSelection("the chosen movie was renamed in Radarr")
+        # The user chose while there was no match. The same match from Radarr is no change.
+        rows = [{**row, "movieId": None} if row.get("movieId") else row for row in rows]
     if identity(rows, app) != job["identity"]:
         raise StaleSelection("queue changed")
 
@@ -377,14 +389,18 @@ def adopt(job, items, folder):
     job["items"] = done + planned
     job["status"] = "active"
     job.pop("replan", None)
-    if "picks" not in job:
+    if not job.keys() & {"picks", "movie"}:
         job.pop("choices", None)
 
 
 def process(app, job, rows, cfg, persist, heartbeat):
     folder = cfg.stage / job["id"]
     raw = job.get("raw")
+    chosen = job.get("movie")
     movie = raw and raw["row"]["movieId"]
+    if not raw and (chosen or job.get("replan")):
+        matched = next((row["movieId"] for row in rows if row.get("movieId")), None)
+        movie = matched or chosen and chosen["target"]
     if raw and "picks" not in job:
         # A new plan covers the file as it is now, also with an MKV that is already staged.
         raw["file"] = app.raw_file(movie, raw["file"]["id"]) or raw["file"]
@@ -392,16 +408,20 @@ def process(app, job, rows, cfg, persist, heartbeat):
             if item["target"] == movie:
                 item["replaces"] = raw["file"]
     for item in pending(job):
-        if item.get("submitting") or "fileId" in item or blocker(app, job, item):
+        try:
+            settled = item.get("submitting") or "fileId" in item or blocker(app, job, item)
+        except Gone:
+            continue  # The plan below no longer has this movie, or says that it is gone.
+        if settled:
             publish(app, job, item, cfg, persist, heartbeat)
-    # The release can have been matched to another movie before Radarr imported it.
-    unplanned = raw and all(item["target"] != movie for item in job.get("items", []))
+    # Items for another movie can be left from before the user or Radarr named this one.
+    unplanned = movie and all(item["target"] != movie for item in job.get("items", []))
     if "items" not in job or pending(job) or unplanned:
         check_release(app, job, cfg, rows)
         if "picks" in job:
             # Older jobs may have saved remux or submission fields in the selection.
             job["picks"] = [match(i) for i in job["picks"]]
-        items = plan(app, [raw["row"]] if raw else rows, cfg, job.get("picks"), raw)
+        items = plan(app, [raw["row"]] if raw else rows, cfg, job.get("picks"), raw, chosen)
         if (
             raw
             and "picks" not in job
@@ -431,7 +451,7 @@ def process(app, job, rows, cfg, persist, heartbeat):
             publish(app, job, item, cfg, persist, heartbeat)
             for key in ("reason", "since", "errors"):
                 job.pop(key, None)
-    for key in ("reason", "since", "errors", "replan", "approved", "confirmed", "picks", "choices"):
+    for key in ("reason", "since", "errors", "replan", "approved", "confirmed", *DECISION):
         job.pop(key, None)
     job["status"] = "complete" if job["items"] else "ignored"
     persist()
@@ -451,7 +471,13 @@ def record(app, token, rows):
 
 
 def revision(record):
-    """Detect changes to hidden queue IDs and cuts as well as visible fields."""
+    """Detect changes to hidden queue IDs and cuts as well as visible fields.
+
+    The movies to pick from follow the library and say nothing about the release.
+    """
+    if "movies" in (record.get("choices") or {}):
+        offered = {k: v for k, v in record["choices"].items() if k != "movies"}
+        record = {**record, "choices": offered}
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
 
 
@@ -472,16 +498,24 @@ def activate(app, job, rows, request):
     if action in ("approve", "choose"):
         # A decision belongs to the queue the reviewer saw, even across dry runs.
         job["identity"] = request.get("identity")
-        job.pop("picks", None)
-        job.pop("choices", None)
+        for field in DECISION:
+            job.pop(field, None)
         if action == "choose":
-            job.update(picks=request["items"], choices=request["choices"])
+            job["choices"] = request["choices"]
+            if "movie" in request:
+                job["movie"] = request["movie"]
+            if request.get("items"):
+                job["picks"] = request["items"]
         elif "raw" in job:
             job["picks"] = request["items"]
         else:
             job["approved"] = request["items"]
     elif rows and not job.get("picks"):
         job["identity"] = identity(rows, app)
+        if "movie" in job and {row.get("movieId") for row in rows} == {job["movie"]["target"]}:
+            # Radarr agrees by now, so there is nothing left to choose.
+            del job["movie"]
+            job.pop("choices", None)
     job.update(status="active", replan=True, lastRequestId=request_id(request))
 
 
@@ -639,8 +673,8 @@ def poll(app, cfg, heartbeat):
         except Review as error:
             job.update(status="review", reason=str(error))
             if isinstance(error, StaleSelection):
-                job.pop("picks", None)
-                job.pop("choices", None)
+                for key in DECISION:
+                    job.pop(key, None)
             if error.choices:
                 job["choices"] = error.choices
             persist()
