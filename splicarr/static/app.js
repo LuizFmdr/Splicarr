@@ -415,7 +415,12 @@ function detail(j) {
           (j.status === "complete" ? "Replaced raw import" : "Raw import") +
           "</strong><p>" +
           esc(j.replaces) +
-          "</p></div>"
+          "</p>" +
+          // Images are imported either way.
+          (data.polls[j.app]?.holding === false && !/\.iso$/i.test(j.replaces)
+            ? '<p>Radarr can import the next disc raw too. <a href="#settings/connect">Hold Discs</a> stops that.</p>'
+            : "") +
+          "</div>"
         : "") +
       (j.request ? pending(j) : "") +
       j.items

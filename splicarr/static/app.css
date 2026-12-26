@@ -572,6 +572,10 @@ footer .push {
 .detail p {
   font-size: 13px;
 }
+.detail a {
+  color: var(--fg);
+  text-decoration: underline;
+}
 dl {
   display: grid;
   align-items: baseline;
