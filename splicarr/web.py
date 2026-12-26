@@ -125,7 +125,11 @@ def jobs(cfg):
                 if request:
                     pending.pop(key)
                 choices = job.get("choices") if job["status"] == "review" else None
-                picks = request.get("items") or job.get("picks") or []
+                choosing = request.get("action") == "choose"
+                picks = (request.get("items") if choosing else job.get("picks")) or []
+                movie = request.get("movie") or job.get("movie") or {}
+                # The titles on offer belong to the movie of the last check.
+                same = movie.get("target") == (job.get("movie") or {}).get("target")
                 status, progress = stage(job, cfg)
                 yield {
                     "id": job["id"],
@@ -144,9 +148,11 @@ def jobs(cfg):
                     "replaces": job["raw"]["file"]["path"] if "raw" in job else None,
                     "choices": choices
                     and {
-                        "names": [t["name"] for t in choices["targets"]],
-                        "playlists": choices["playlists"],
+                        "names": [t["name"] for t in choices.get("targets", []) if same],
+                        "playlists": choices.get("playlists", []),
                         "picks": {i["name"]: picked(i) for i in picks},
+                        "movies": choices.get("movies"),
+                        "movie": movie.get("target"),
                     },
                 }
 
@@ -433,7 +439,13 @@ def decide(cfg, body):
     if action == "retry" and "raw" in record and body.get("replace") is True:
         request["confirmed"] = record["raw"]["file"]
     if action == "choose":
-        request.update(choices=record.get("choices"), items=chosen(record, body.get("picks")))
+        request["choices"] = record.get("choices")
+        if body.get("movie") is not None:
+            request["movie"] = chosen_movie(record, body["movie"])
+        else:
+            request["items"] = chosen(record, body.get("picks"))
+            if "movie" in record:
+                request["movie"] = record["movie"]
     folder = cfg.state / "requests"
     folder.mkdir(mode=0o750, exist_ok=True)
     file = folder / (job["id"] + ".json")
@@ -441,10 +453,19 @@ def decide(cfg, body):
     if file.exists() and not updating:
         raise ValueError("A decision is already queued. Undo it before choosing again.")
     save(file, request)
-    done = {"approve": "Approved.", "retry": "Retry requested.", "choose": "Playlist chosen."}
+    choice = "Movie" if body.get("movie") is not None else "Playlist"
+    done = {"approve": "Approved.", "retry": "Retry requested.", "choose": f"{choice} chosen."}
     when = "when Dry Run is off" if cfg.dry_run else "at the next poll"
-    result = "Playlist choice updated." if updating else done[action]
+    result = f"{choice} choice updated." if updating else done[action]
     return {"message": f"{result} It runs {when}."}
+
+
+def chosen_movie(record, target):
+    """Return the movie with this ID, but only if the worker offered it."""
+    for movie in (record.get("choices") or {}).get("movies") or []:
+        if movie["target"] == target:
+            return {key: movie[key] for key in ("target", "name")}
+    raise ValueError("Choose a listed movie.")
 
 
 def chosen(record, picks):
@@ -452,7 +473,7 @@ def chosen(record, picks):
 
     A film split across discs has a list of playlists, in the order to join them.
     """
-    offered = record.get("choices") or {"targets": [], "playlists": []}
+    offered = {"targets": [], "playlists": [], **(record.get("choices") or {})}
     films = {t["name"] for t in offered["targets"] if "episode" not in t}
     names = [t["name"] for t in offered["targets"]]
     playlists = {p["playlist"]: p.get("cut") for p in offered["playlists"]}

@@ -11,9 +11,12 @@ import urllib.request
 from pathlib import Path
 
 from .disc import (
+    Gone,
     Review,
     StaleSelection,
     choices,
+    features,
+    film_fits,
     is_dvd,
     movie,
     parse,
@@ -38,6 +41,18 @@ def disc_guess(row):
     # Sonarr has no quality for discs. It files them with ordinary Blu-ray and DVD encodes.
     source = quality.get("source", "unknown") in ("bluray", "dvd", "unknown")
     return "possible" if source and not NOT_DISC.search(row.get("title", "")) else None
+
+
+def words(text):
+    return set(re.findall(r"[^\W_]+", text.casefold()))
+
+
+def named(film):
+    return safe(film["title"]) + f" ({film['year']})"
+
+
+def without_file(film):
+    return film.get("hasFile") is False and not film.get("movieFile")
 
 
 def safe(text):
@@ -140,9 +155,7 @@ class Arr:
             return None
         try:
             file = self.raw_file(event["movieId"], data.get("fileId"))
-        except urllib.error.HTTPError as error:
-            if error.code != 404:
-                raise
+        except Gone:
             file = None  # One movie that is gone must not hide the imports after it.
         if not file:
             return None
@@ -160,21 +173,60 @@ class Arr:
             },
         }
 
-    def plan(self, entries, discs, root, picks=None, raw=None):
-        ids = {e.get(self.id_field) for e in entries}
-        require(
-            len(ids) == 1 and None not in ids and 0 not in ids, "missing or mixed library match"
-        )
+    def film(self, target):
+        try:
+            return self.api(f"movie/{target}")
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+            raise Gone("the movie is no longer in Radarr") from None
+
+    def movies(self, discs, label):
+        """List the movies without a file. Those that fit the discs or the release name lead.
+
+        Runtime and name only put the list in order. The user has to say which movie it is.
+        """
+        found, seen = features(discs), words(label)
+
+        def order(film):
+            runtime = film.get("runtime") or 0
+            fit = any(film_fits(*cut, runtime) for cut in found) if runtime else False
+            titles = [words(film.get(key) or "") for key in ("title", "originalTitle")]
+            told = any(title and title <= seen for title in titles)
+            miss = min(abs(s - runtime * 60) for cut in found for s in cut) if fit else 0
+            return not fit, not told, miss, film["title"].casefold()
+
+        films = sorted((order(f), f["id"], f) for f in self.api("movie") if without_file(f))
+        return [
+            {"target": f["id"], "name": named(f), "runtime": f.get("runtime"), "fits": not unfit}
+            for (unfit, *_), _, f in films
+        ]
+
+    def plan(self, entries, discs, root, picks=None, raw=None, chosen=None):
+        """Turn a release into items. The user can choose the movie if Radarr did not match one."""
+        ids = {e.get(self.id_field) or None for e in entries}
+        app = self.app.capitalize()
+        kinds = "series" if self.tv else "movies"
+        require(len(ids) == 1, f"{app} matches parts of this release to different {kinds}")
         target = ids.pop()
+        unmatched = target is None
+        if chosen and unmatched:
+            target = chosen["target"]
+        if not target:
+            error = Review(f"{app} did not match this release to a {kinds if self.tv else 'movie'}")
+            if not self.tv:
+                error.choices = {"movies": self.movies(discs, entries[0]["title"])}
+            raise error
+        if chosen and target != chosen["target"]:
+            raise StaleSelection("Radarr now matches this release to another movie")
         if picks and any(i["target"] != target for i in picks):
             raise StaleSelection("queue target changed")
         if not self.tv:
-            details = self.api(f"movie/{target}")
-            require(
-                raw or (details.get("hasFile") is False and not details.get("movieFile")),
-                "existing movie protected",
-            )
-            item = {"target": target, "name": safe(details["title"]) + f" ({details['year']})"}
+            details = self.film(target)
+            item = {"target": target, "name": named(details)}
+            if chosen and not without_file(details):
+                raise StaleSelection("the chosen movie already has a file")
+            require(raw or without_file(details), "existing movie protected")
             if raw:
                 item["replaces"] = raw["file"]
             if picks:
@@ -205,6 +257,9 @@ class Arr:
                 return [{**item, "parts": [{"playlist": str(path)} for path in paths]}]
             except Review as error:
                 error.choices = choices([item], discs, details["runtime"])
+                if error.choices and unmatched:
+                    # The movie can be the wrong one. Leave a way to correct that.
+                    error.choices["movies"] = self.movies(discs, entries[0]["title"])
                 raise
 
         require(len({row["title"] for row in entries}) == 1, "mixed episode labels")
@@ -304,7 +359,7 @@ class Arr:
             file_id = episode.get("episodeFileId")
             require(file_id or episode.get("hasFile") is False, "uncertain episode file status")
             return self.api(f"episodefile/{file_id}") if file_id else None
-        film = self.api(f"movie/{item['target']}")
+        film = self.film(item["target"])
         require(film.get("id") == item["target"], "movie changed")
         if film["hasFile"] or film.get("movieFile"):
             return film.get("movieFile") or self.api("moviefile", movieId=item["target"])[0]

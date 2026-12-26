@@ -26,6 +26,10 @@ class StaleSelection(Review):
     """The user must see current options before choosing again."""
 
 
+class Gone(StaleSelection):
+    """The movie was deleted from the library."""
+
+
 class Later(Exception):
     """Nothing is wrong with the release. Try again at the next poll."""
 
@@ -397,18 +401,44 @@ def titles(disc):
     return result
 
 
-def misses(path, seconds, runtime):
-    """Return how many seconds a cut is off the listed runtime, as it plays and at film speed.
+def lengths(path, seconds):
+    """Return how long a cut is as it plays and at film speed.
 
     PAL DVDs play most films at 25 instead of 24 frames per second. That takes 4% off.
     """
-    plain = abs(seconds - runtime * 60)
-    if is_dvd(path) and read_title(path).pal:
-        return plain, abs(seconds * 25 / 24 - runtime * 60)
-    return plain, plain
+    pal = is_dvd(path) and read_title(path).pal
+    return seconds, seconds * 25 / 24 if pal else seconds
+
+
+def misses(path, seconds, runtime):
+    """Return how many seconds a cut is off the listed runtime, as it plays and at film speed."""
+    return tuple(abs(found - runtime * 60) for found in lengths(path, seconds))
+
+
+def features(discs):
+    """Return the lengths a film on these discs can have. Leave out short extras.
+
+    A film can also be split across all discs, with the longest cut of each as a part.
+    """
+    cuts = [(Path(cut["playlist"]), cut["seconds"]) for cut in distinct_cuts(discs)]
+    longest = {}
+    for path, seconds in cuts:
+        longest[path.parent] = max(seconds, longest.get(path.parent, 0))
+    least = max(longest.values(), default=0) / 2
+    found = [lengths(path, seconds) for path, seconds in cuts if seconds >= least]
+    total = sum(longest.values())
+    return found + [(total, total)] * (len(longest) > 1)
 
 
 def choices(targets, discs, runtime=None):
+    """List what the user can pick from, with the closest runtime first."""
+    found = distinct_cuts(discs)
+    if runtime:
+        found.sort(key=lambda cut: min(misses(Path(cut["playlist"]), cut["seconds"], runtime)))
+    return {"targets": targets, "playlists": found} if targets and found else None
+
+
+def distinct_cuts(discs):
     """List every distinct cut. Skip playlists that automatic matching cannot read."""
     found = []
     for disc in discs:
@@ -428,23 +458,25 @@ def choices(targets, discs, runtime=None):
                         "cut": cut_id(items),
                     }
                 )
-    if runtime:
-        found.sort(key=lambda cut: min(misses(Path(cut["playlist"]), cut["seconds"], runtime)))
-    return {"targets": targets, "playlists": found} if targets and found else None
+    return found
 
 
 def fits(seconds, runtime):
     return abs(seconds - runtime * 60) <= max(180, runtime * 60 * 0.04)
 
 
+def film_fits(played, at_film_speed, runtime):
+    """Not every PAL film is sped up, so a cut may fit either way."""
+    return fits(played, runtime) or abs(at_film_speed - runtime * 60) <= 180
+
+
 def movie(disc, runtime):
     require(runtime and runtime > 0, "no reliable runtime")
     matches = []
     for items, path in titles(disc).items():
-        seconds = length(items)
-        # Not every PAL film is sped up, so a cut may fit either way. If two do, the user decides.
-        if fits(seconds, runtime) or misses(path, seconds, runtime)[1] <= 180:
+        if film_fits(*lengths(path, length(items)), runtime):
             matches.append(path)
+    # If two cuts fit, the user decides.
     require(len(matches) == 1, f"{len(matches)} distinct cuts match movie runtime")
     return matches[0]
 

@@ -91,7 +91,7 @@ class WorkerCase(unittest.TestCase):
         if endpoint == "command" and body is None:
             return self.commands
         if endpoint == "command":
-            self.assertTrue(self.job()["items"][0]["submitting"])
+            self.assertTrue(any(item.get("submitting") for item in self.job()["items"]))
             self.posts.append(body)
             return {"id": 3}
         if endpoint == "command/3":
