@@ -388,6 +388,13 @@ class MediaTests(unittest.TestCase):
         image, folder = self.root / "disc.iso", self.root / "disc"
         folder.mkdir()
         dvd.rename(folder / "VIDEO_TS")
+        extras = folder / "Extras" / "Tools"
+        extras.mkdir(parents=True)
+        (extras / "Install.EXE").write_bytes(b"placeholder")
+        tool("genisoimage -quiet -udf -o", image, folder)
+        with self.assertRaisesRegex(Review, "blocked .exe"):
+            disc.discover(image)
+        shutil.rmtree(folder / "Extras")
         tool("genisoimage -quiet -dvd-video -o", image, folder)
         (folder / "VIDEO_TS").rename(dvd)
         folder.rmdir()

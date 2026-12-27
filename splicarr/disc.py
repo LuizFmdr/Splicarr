@@ -16,6 +16,24 @@ DISC_NUMBER = re.compile(
 )
 
 
+BLOCKED_EXTENSIONS = frozenset("""
+exe com scr pif cpl msi msp mst msix msixbundle appx appxbundle appinstaller
+application appref-ms dll ocx sys drv gadget diagcab chm hlp lnk url website scf
+library-ms search-ms settingcontent-ms bat cmd ps1 ps1xml psc1 psm1 psd1 vbs vbe vb
+js jse wsf wsh wsc sct hta reg jnlp jar py pyw pl rb sh bash zsh command applescript
+scpt workflow desktop run appimage apk pkg
+""".split())
+
+
+def blocked_file(name):
+    """Match the final extension, including shortcuts disguised as video files."""
+    name = name.partition(":")[0].rstrip(" .").casefold()
+    _, dot, ext = name.rpartition(".")
+    if name == "autorun.inf" or (dot and ext in BLOCKED_EXTENSIONS):
+        return f"blocked .{ext} file in disc download"
+    return ""
+
+
 class Review(Exception):
     """Do not attempt automatic import."""
 
@@ -67,6 +85,7 @@ def discover(root):
                 problem = "symlink inside download"
             require(name.upper() not in ("AACS", "BDSVM"), "protected disc layout")
         for name in files:
+            problem = problem or blocked_file(name)
             if not (d / name).is_file():
                 problem = problem or "special file inside download"
             elif name.lower().endswith(".iso"):
@@ -96,7 +115,8 @@ def image_of(disc):
 
 def open_image(image):
     disc = image / "VIDEO_TS"
-    require(dvd_file(disc / "VIDEO_TS.IFO"), "no DVD found in the ISO image")
+    require(not image.is_symlink(), "linked ISO image")
+    require(find_in_image(image, "VIDEO_TS.IFO", inspect=True), "no DVD found in the ISO image")
     return disc
 
 
@@ -109,7 +129,7 @@ def dvd_file(path):
     return (path, 0, path.stat().st_size) if path.is_file() else None
 
 
-def find_in_image(image, wanted):
+def find_in_image(image, wanted, *, inspect=False):
     """Find a file of the VIDEO_TS folder in an ISO image. Return its position and size.
 
     DVD players and FFmpeg go by the UDF file system. On a DVD that has one partition, and
@@ -150,20 +170,39 @@ def find_in_image(image, wanted):
             require(start + size <= end, "incomplete ISO image")
             return start, size
 
+        # Check the entire UDF tree once during discovery, including DVD-ROM extras.
+        # Later title reads only need the two directories on the path to the file.
+        pending = []
+        seen = set()
+        remaining = 32 * 1024 * 1024
+
         def folder(block):
+            nonlocal remaining
             """Map the names in a folder to the blocks of their entries."""
             at, size = contents(block, 4)
             require(size <= 1_000_000, "oversized folder in the ISO image")
+            remaining -= size
+            require(remaining >= 0, "oversized directory tree in the ISO image")
             data, at, found = read(at, size), 0, {}
             while at + 38 <= size and number(data, at, 2) == 257:
                 name = at + 38 + number(data, at + 36, 2)
                 after = name + data[at + 19]
                 # Skip deleted files and the parent folder.
-                if after <= size and not data[at + 18] & 12:
+                require(after <= size, "damaged ISO image")
+                if not data[at + 18] & 12:
                     code = "utf-16-be" if data[name : name + 1] == b"\x10" else "latin-1"
                     text = data[name + 1 : after].decode(code, "replace").upper()
-                    found.setdefault(text, number(data, at + 24))
+                    child = number(data, at + 24)
+                    if inspect:
+                        if data[at + 18] & 2:
+                            require(child not in seen and len(seen) < 8000, "invalid ISO directory tree")
+                            seen.add(child)
+                            pending.append(child)
+                        elif reason := blocked_file(text):
+                            raise Review(reason)
+                    found.setdefault(text, child)
                 at += after - at + 3 & ~3
+            require(not any(data[at:]), "damaged ISO directory")
             return found
 
         anchor = read(256 * SECTOR) if end >= 257 * SECTOR else b""
@@ -179,7 +218,14 @@ def find_in_image(image, wanted):
         require(b"*UDF Metadata Partition" not in volume, blu_ray)
         root = folder(number(descriptor(number(volume, 252), 256), 404))
         require("BDMV" not in root, blu_ray)
-        files = folder(root["VIDEO_TS"]) if "VIDEO_TS" in root else {}
+        if "VIDEO_TS" not in root:
+            return None
+        if inspect:
+            require(root["VIDEO_TS"] in seen, "invalid VIDEO_TS directory")
+            pending.remove(root["VIDEO_TS"])
+        files = folder(root["VIDEO_TS"])
+        while pending:
+            folder(pending.pop())
         return contents(files[wanted], 5) if wanted in files else None
 
 
