@@ -570,6 +570,37 @@ class ImageTests(unittest.TestCase):
         with self.assertRaisesRegex(disc.Review, "missing disc number"):
             disc.season_map(disc.discover(root), catalog, 2, 24, root)
 
+    def test_program_in_image_holds_release(self):
+        make_dvd(self.dvd, [(0, 6000)])
+        extra = self.dvd / "film.mkv.LnK"
+        extra.write_bytes(b"placeholder")
+        make_iso(self.image, self.dvd)
+        for path in (self.image, self.root):
+            with self.assertRaisesRegex(disc.Review, "blocked .lnk"):
+                disc.discover(path)
+        extra.rename(self.dvd / "film.exe.srt")
+        make_iso(self.image, self.dvd)
+        self.assertEqual(disc.discover(self.image), [self.image / "VIDEO_TS"])
+
+    def test_cyclic_iso_directory_goes_to_review(self):
+        make_dvd(self.dvd, [(0, 6000)])
+        make_iso(self.image, self.dvd)
+        # Point the first child of VIDEO_TS back at the directory itself.
+        first = 265 * 2048 + 40
+        self.patch(first + 18, b"\x02")
+        self.patch(first + 24, (3).to_bytes(4, "little"))
+        with self.assertRaisesRegex(disc.Review, "invalid ISO directory tree"):
+            disc.discover(self.image)
+
+    def test_program_in_disc_folder_but_ignore_non_disc_downloads(self):
+        tools = self.root / "Extras"
+        tools.mkdir()
+        (tools / "rename.PS1").write_bytes(b"placeholder")
+        self.assertEqual(disc.discover(self.root), [])
+        make_pl(self.root / "BDMV", 1, (1, 6000))
+        with self.assertRaisesRegex(disc.Review, "blocked .ps1"):
+            disc.discover(self.root)
+
     def test_images_that_are_not_a_dvd(self):
         make_dvd(self.dvd, [(0, 6000)])
         for size in (0, 2048, 600_000):
@@ -784,6 +815,7 @@ def make_iso(image, folder, name="VIDEO_TS"):
 
     files = sorted(folder.iterdir())
     root, inside = listing([name], 3), listing([file.name for file in files], 5)
+    root[40 + 18] = 2  # Directory flag on the root entry for VIDEO_TS.
     blocks = [
         block(256, (404, 1, 4)),
         entry(4, 2, len(root)),
