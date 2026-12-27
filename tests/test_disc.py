@@ -582,6 +582,24 @@ class ImageTests(unittest.TestCase):
         make_iso(self.image, self.dvd)
         self.assertEqual(disc.discover(self.image), [self.image / "VIDEO_TS"])
 
+    def test_check_literal_and_stream_names_in_folder_and_image(self):
+        make_dvd(self.dvd, [(0, 6000)])
+        for name, ext in (
+            ("film:extras.LnK", "lnk"),
+            ("film.ps1. :notes", "ps1"),
+            ("AUTORUN.INF:metadata", "inf"),
+        ):
+            with self.subTest(name=name):
+                extra = self.dvd / name
+                extra.write_bytes(b"placeholder")
+                make_iso(self.image, self.dvd)
+                for path in (self.dvd, self.image):
+                    with self.subTest(path=path):
+                        with self.assertRaisesRegex(disc.Review, "blocked [.]" + ext):
+                            disc.discover(path)
+                extra.unlink()
+        self.assertEqual(disc.blocked_file("film:extras.exe.srt"), "")
+
     def test_cyclic_iso_directory_goes_to_review(self):
         make_dvd(self.dvd, [(0, 6000)])
         make_iso(self.image, self.dvd)
