@@ -235,6 +235,14 @@ class CheckerTests(unittest.TestCase):
             {f"E{n}.{x}" for n in (1, 2, 3) for x in ("mkv", "en.srt")},
         )
 
+    def test_only_shifts_over_half_a_second_are_repaired(self):
+        near, far = self.add("E1", "a"), self.add("E2", "b")
+        self.fits = {("E1", "a"): answer(-450, 500), ("E2", "b"): answer(100, 550)}
+        work = Checker(self.state, fix=True)
+        work.folder(self.season)
+        self.assertEqual(self.rows(work), {"E1": "ok", "E2": "fixed"})
+        self.assertEqual([near.read_text(), far.read_text()], ["a", "synced b"])
+
     def test_finished_and_restored_files_are_left_alone(self):
         sub = self.add("E1", "a")
         self.fits = {("E1", "a"): answer(900)}

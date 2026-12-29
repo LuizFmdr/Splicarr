@@ -70,7 +70,7 @@ Splicarr can also check the external subtitles in your library against the sound
 
 | Finding | What **fix** mode does |
 | --- | --- |
-| Shifted, drifting, or off from some point onward | Moves the lines with [LAPSE](https://github.com/Schwponaco-org/lapse). When the subtitle has to jump back, Splicarr picks the pause where the jump fits, because LAPSE can cut a few lines early. |
+| Shifted, drifting, or off from some point onward | Moves the lines with [LAPSE](https://github.com/Schwponaco-org/lapse). When the subtitle has to jump back, Splicarr picks the pause where the jump fits, because LAPSE can cut a few lines early. Shifts of up to half a second are left alone. |
 | Belongs to another episode | Looks for the right subtitle among the other episodes in the folder and puts it in place. If none fits, it has Bazarr [get another one](#together-with-bazarr), up to three times. |
 | Segments missing or in another order, for example a file for a whole broadcast next to videos of single cartoons | With `WHISPER_URL` set, finds the subtitle in the folder that has the words, cuts out the lines this video needs and moves each segment to where it is said. Lines that the video has no room for belong to another one and are left out. |
 | Unclear from the sound alone | With `WHISPER_URL` set, compares the words with a transcript. That settles most of these files, including subtitles with several jumps or the wrong speed. |
