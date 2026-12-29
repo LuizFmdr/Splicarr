@@ -24,7 +24,7 @@ from .arr import NoRedirect
 
 VIDEOS = {".mkv", ".mp4", ".m4v", ".avi", ".ts", ".webm"}
 SUBTITLES = {".srt", ".ass", ".ssa", ".vtt"}
-CLOSE = 200  # ms. Smaller errors are hard to notice, and measuring speech is not exact.
+CLOSE = 500  # ms. Smaller errors are hard to notice, and measuring speech is not exact.
 SETTLED = 300  # ms. A repaired file may measure this far off before it is held.
 # An uncertain answer this close and this strong is still the right episode. Of 132 wrong
 # pairings in one season none reached 3.9, but one in thirteen landed within the 3 seconds.
