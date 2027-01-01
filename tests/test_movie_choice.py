@@ -100,6 +100,7 @@ class MovieChoiceTests(WorkerCase):
         self.held("2 distinct cuts")
         offered = self.shown()["choices"]
         self.assertEqual((offered["movie"], offered["names"]), (1, ["Feature (2001)"]))
+        self.assertEqual(offered["runtime"], 100)
         self.choose(picks={"Feature (2001)": str(other)})
         self.poll()
         self.completed(1)

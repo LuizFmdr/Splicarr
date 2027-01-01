@@ -437,6 +437,17 @@ class DvdTests(unittest.TestCase):
         found = disc.choices([{"name": "Film"}], [self.dvd])["playlists"]
         self.assertEqual([c["playlist"] for c in found], [str(self.dvd / "title-02")])
 
+    def test_reason_names_the_title_that_is_not_on_offer(self):
+        make_dvd(self.dvd, [(0, 4720)], [(1, 1)], [(2, 285)])
+        self.patch("VIDEO_TS.IFO", 2048 + 8 + 12 + 1, b"\2")
+        with self.assertRaisesRegex(disc.Review, "^title-02: multi-angle title$"):
+            disc.movie(self.dvd, 82)
+        offered = disc.choices([{"name": "Film"}], [self.dvd], 82)
+        self.assertEqual(offered["runtime"], 82)
+        self.assertEqual(
+            [Path(cut["playlist"]).name for cut in offered["playlists"]], ["title-01", "title-03"]
+        )
+
     def test_reject_damaged_or_encrypted_media(self):
         title = self.dvd / "title-01"
         vob = self.dvd / "VTS_01_1.VOB"

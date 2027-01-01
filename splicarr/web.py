@@ -150,6 +150,7 @@ def jobs(cfg):
                     and {
                         "names": [t["name"] for t in choices.get("targets", []) if same],
                         "playlists": choices.get("playlists", []),
+                        "runtime": choices.get("runtime"),
                         "picks": {i["name"]: picked(i) for i in picks},
                         "movies": choices.get("movies"),
                         "movie": movie.get("target"),

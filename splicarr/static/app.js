@@ -185,7 +185,7 @@ const actions = {
 function actionButton(j, name, ico, label, spoken = label) {
   return (
     '<button class="btn' +
-    (name === "approve" ? " primary" : "") +
+    (name === "approve" || name === "choose" ? " primary" : "") +
     '" data-act="' +
     name +
     '" aria-label="' +
@@ -288,16 +288,35 @@ function watchMovie(j) {
     select.onchange();
   };
 }
+function playlistHelp(j) {
+  if (j.app === "sonarr")
+    return "<strong>Which playlist is which episode?</strong><p>Splicarr could not match them by itself. Select a playlist for each episode and press Choose. Episodes left empty are not imported.";
+  const { names, playlists, runtime } = j.choices;
+  return (
+    "<strong>Which " +
+    (playlists[0].playlist.includes("/VIDEO_TS/") ? "title" : "playlist") +
+    " is the film?</strong><p>Splicarr could not tell by itself. " +
+    (runtime
+      ? "Radarr lists " + esc(names[0]) + " at " + runtime + " min. The closest length comes first."
+      : "Compare the lengths with the runtime of " + esc(names[0]) + ".") +
+    " Select the film and press Choose. " +
+    (dry() ? "Once Dry Run is off, Splicarr" : "Splicarr then") +
+    " makes an MKV from it and " +
+    (j.replaces ? "replaces the raw import." : "imports it.")
+  );
+}
 function playlistPicker(j) {
   const { names, playlists, picks } = j.choices;
+  const split = (p) => p.playlist.split(/\/BDMV\/PLAYLIST\/|\/VIDEO_TS\//);
   // Only a film on several Blu-rays can be joined. It gets one field per disc.
-  const discs = new Set(playlists.map((p) => p.playlist.split("/BDMV/PLAYLIST/")[0]));
+  const discs = new Set(playlists.map((p) => split(p)[0]));
   const joins = j.app === "radarr" && playlists[0].playlist.includes("/BDMV/PLAYLIST/");
   const fields = names.flatMap((name) =>
     Array.from({ length: joins ? discs.size : 1 }, (_, n) => [name, n]),
   );
   return (
-    '<div class="detail"><strong>Choose playlists</strong><p>Compare the lengths with your disc. Titles left empty are not imported.' +
+    '<div class="detail">' +
+    playlistHelp(j) +
     (fields.length > names.length
       ? " If the film is split across discs, choose its parts in the order they play. One playlist alone is imported as the whole film."
       : "") +
@@ -313,14 +332,15 @@ function playlistPicker(j) {
           '"><option value="">Not selected</option>' +
           playlists
             .map((p) => {
-              const [disc, file] = p.playlist.split(/\/BDMV\/PLAYLIST\/|\/VIDEO_TS\//);
+              const [disc, file] = split(p);
               return (
                 '<option value="' +
                 esc(p.playlist) +
                 '"' +
                 ([].concat(picks[name] || [])[n] === p.playlist ? " selected" : "") +
                 ">" +
-                esc(clock(p.seconds) + " · " + file + " · " + disc.split("/").pop()) +
+                esc(clock(p.seconds) + " · " + file) +
+                (discs.size > 1 ? esc(" · " + disc.split("/").pop()) : "") +
                 " · " +
                 p.clips +
                 (p.clips === 1 ? " clip" : " clips") +
@@ -449,7 +469,11 @@ function detail(j) {
             ? "<p>Dry runs check this release again at every poll.</p>"
             : j.replaces
               ? "<p>Retry asks you to confirm and checks the release again. If one playlist matches, or you already chose one, it replaces the raw import without a separate approval.</p>"
-              : "<p>Check the importing app’s history first. Retry matches the release again, reuses a finished MKV and never replaces a library file.</p>"
+              : picking && !j.items.length
+                ? "<p>Retry only checks the release again. Use it after you change the files or something in " +
+                  cap(j.app) +
+                  ".</p>"
+                : "<p>Check the importing app’s history first. Retry matches the release again, reuses a finished MKV and never replaces a library file.</p>"
           : j.status === "planned"
             ? j.preview
               ? "<p>Approve this exact plan to run it once Dry Run is off.</p>"
