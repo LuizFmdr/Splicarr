@@ -294,7 +294,7 @@ function playlistHelp(j) {
   const { names, playlists, runtime } = j.choices;
   return (
     "<strong>Which " +
-    (playlists[0].playlist.includes("/VIDEO_TS/") ? "title" : "playlist") +
+    (playlists[0].playlist.includes("/BDMV/PLAYLIST/") ? "playlist" : "title") +
     " is the film?</strong><p>Splicarr could not tell by itself. " +
     (runtime
       ? "Radarr lists " + esc(names[0]) + " at " + runtime + " min. The closest length comes first."
@@ -307,9 +307,9 @@ function playlistHelp(j) {
 }
 function playlistPicker(j) {
   const { names, playlists, picks } = j.choices;
-  const split = (p) => p.playlist.split(/\/BDMV\/PLAYLIST\/|\/VIDEO_TS\//);
+  const folder = (p) => p.playlist.replace(/\/(BDMV\/PLAYLIST|VIDEO_TS)\/[^/]+$/, "");
   // Only a film on several Blu-rays can be joined. It gets one field per disc.
-  const discs = new Set(playlists.map((p) => split(p)[0]));
+  const discs = new Set(playlists.map(folder));
   const joins = j.app === "radarr" && playlists[0].playlist.includes("/BDMV/PLAYLIST/");
   const fields = names.flatMap((name) =>
     Array.from({ length: joins ? discs.size : 1 }, (_, n) => [name, n]),
@@ -331,22 +331,20 @@ function playlistPicker(j) {
           esc(name) +
           '"><option value="">Not selected</option>' +
           playlists
-            .map((p) => {
-              const [disc, file] = split(p);
-              return (
+            .map(
+              (p) =>
                 '<option value="' +
                 esc(p.playlist) +
                 '"' +
                 ([].concat(picks[name] || [])[n] === p.playlist ? " selected" : "") +
                 ">" +
-                esc(clock(p.seconds) + " · " + file) +
-                (discs.size > 1 ? esc(" · " + disc.split("/").pop()) : "") +
+                esc(clock(p.seconds) + " · " + p.playlist.split("/").pop()) +
+                (discs.size > 1 ? esc(" · " + folder(p).split("/").pop()) : "") +
                 " · " +
                 p.clips +
                 (p.clips === 1 ? " clip" : " clips") +
-                "</option>"
-              );
-            })
+                "</option>",
+            )
             .join("") +
           "</select></label>",
       )
