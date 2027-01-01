@@ -694,11 +694,11 @@ search.oninput = () => (page === "subtitles" ? subtitleRows() : rows());
 // Listed in the order the page shows them: what needs a person comes first.
 const verdicts = {
   failed: ["review", "warn", "Splicarr could not read the video or the subtitle."],
-  held: ["review", "warn", "A repair did not check out, or Bazarr could not help. Nothing was changed."],
+  held: ["review", "warn", "A repair did not check out, or no download from Bazarr was good enough."],
   suspect: ["review", "warn", "The subtitle has no clear match with any video in the folder."],
   wrong: ["review", "warn", "The subtitle belongs to another episode."],
   unmatched: ["review", "warn", "The subtitle belongs to another episode, and there is no replacement."],
-  off: ["review", "warn", "The lines are out of sync. SUBTITLES=fix moves them."],
+  off: ["review", "warn", "The lines are out of sync. SUBTITLES=fix moves them or asks Bazarr for another subtitle."],
   unsure: ["review", "warn", "The subtitle seems right, but the speech is too unclear to move it."],
   waiting: ["clock", "warn", "Bazarr has no other subtitle to offer now. Splicarr asks again later."],
   fixed: ["check", "good", "Splicarr repaired this file."],
