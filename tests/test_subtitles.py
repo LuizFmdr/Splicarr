@@ -436,6 +436,80 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual((self.rows(work), sub.read_text()), ({"E1": "held"}, "d3"))
         self.assertEqual(work.backup(sub).read_text(), "d0")
 
+    def loose(self, movie=False, **shares):
+        """Files with the right words. A share of 0.9 is in time, and 0.7 needs a repair first."""
+
+        def by_words(video, sub, data, *_):
+            share = shares[data.decode().removeprefix("moved ")]
+            if share >= subtitles.SURE:
+                return "ok", None, ""
+            return "loose", b"moved " + data if share == 0.7 else data, share
+
+        self.enterContext(patch.object(subtitles, "by_words", by_words))
+        fake, sub, work = self.bazarr(next(iter(shares)), movie=movie)
+        work.whisper = "tcp://x:1"
+        fake.history = [fake.event(1, next(iter(shares)))]
+        for name in shares:
+            fake.offer(name)
+        fake.automatic = list(shares)[1:]
+        return fake, sub, work
+
+    def test_a_loose_file_is_replaced_until_one_is_in_time(self):
+        for movie in (False, True):
+            with self.subTest(movie=movie):
+                fake, sub, work = self.loose(movie, x0=0.01, x1=0.3, x2=0.9, x3=0.9)
+                work.db.execute("DELETE FROM subtitles")
+                shutil.rmtree(self.state / "replaced", ignore_errors=True)
+                for _ in range(5):
+                    work.folder(self.season)
+                self.assertEqual((self.rows(work), sub.read_text()), ({"E1": "ok"}, "x2"))
+                self.assertEqual(len(fake.posts), 2)
+                self.assertEqual(work.db.execute("SELECT count(*) FROM loose").fetchone(), (0,))
+
+    def test_the_closest_loose_file_stays_when_none_is_in_time(self):
+        fake, sub, work = self.loose(x0=0.01, x1=0.6, x2=0.2)
+        for _ in range(5):
+            work.folder(self.season)
+        self.assertEqual((self.rows(work), sub.read_text()), ({"E1": "held"}, "x1"))
+        self.assertEqual(len(fake.posts), 2)
+        self.assertFalse(work.pending(self.season / "E1.mkv", sub))
+        self.assertIn("60% of its lines in time", self.output.getvalue())
+
+    def test_a_repair_stays_when_it_is_closer_than_every_download(self):
+        fake, sub, work = self.loose(x0=0.7, x1=0.2)
+        for _ in range(4):
+            work.folder(self.season)
+        self.assertEqual((self.rows(work), sub.read_text()), ({"E1": "fixed"}, "moved x0"))
+
+    def test_a_loose_file_stays_when_the_next_one_has_other_words(self):
+        fake, sub, work = self.loose(x0=0.4)
+        fake.offer("d1")
+        fake.automatic = ["d1"]
+        real = subtitles.by_words
+        with patch.object(
+            subtitles,
+            "by_words",
+            lambda v, s, data, *_: ("wrong", None, "") if data == b"d1" else real(v, s, data),
+        ):
+            for _ in range(4):
+                work.folder(self.season)
+        self.assertEqual((self.rows(work), sub.read_text()), ({"E1": "held"}, "x0"))
+
+    def test_a_loose_file_is_only_reported_in_check_mode(self):
+        fake, sub, work = self.loose(x0=0.7, x1=0.9)
+        work.fix = False
+        work.folder(self.season)
+        self.assertEqual((self.rows(work), sub.read_text()), ({"E1": "off"}, "x0"))
+        self.assertEqual(fake.posts, [])
+
+    def test_loose_files_of_an_older_video_are_forgotten(self):
+        fake, sub, work = self.loose(x0=0.6)
+        work.folder(self.season)
+        (self.season / "E1.mkv").write_text("upgrade")
+        sub.write_text("x0")
+        work.folder(self.season)
+        self.assertEqual(work.db.execute("SELECT count(*) FROM loose").fetchone(), (1,))
+
     def test_the_only_subtitle_is_never_deleted(self):
         fake, sub, work = self.bazarr()
         fake.offer("d0")
@@ -775,12 +849,27 @@ class TranscriptTests(unittest.TestCase):
         self.assertIn("120 of 132 lines fit", detail)
         self.assertRegex(detail, r"\d+ placed by the lines around them, 12 lines dropped")
 
+    def test_right_words_at_scattered_times_are_loose(self):
+        # Timed for another cut: every few lines the error is a different one.
+        rng = random.Random(4)
+        starts = sorted(s + 20000 + rng.randint(-9000, 9000) for s in self.starts)
+        data = self.subtitle(starts)
+        status, best, share = self.ask(data)
+        self.assertEqual(status, "loose")
+        self.assertLess(share, subtitles.SURE)
+        self.assertEqual(sorted(texts(best)), sorted(texts(data)))
+        # Lines that are heard while they are shown are fine, whatever their starts say.
+        with (
+            patch.object(transcript, "said_when_shown", return_value=0.8),
+            patch.object(subtitles, "by_segments", return_value=(None, False, "")),
+        ):
+            self.assertEqual(self.ask(data), ("unsure", None, ""))
+
     def test_nothing_changes_when_too_many_lines_have_no_sure_place(self):
         data = self.with_a_segment_too_many(late=3000)
         data = retime(data, [(a + 5000, b + 5000) for a, b in cues(data)])
-        status, moved, detail = self.ask(data, missed=range(70, 120))
-        self.assertEqual((status, moved), ("held", None))
-        self.assertRegex(detail, r"no sure place for \d+ of 132 lines, left as it is")
+        status, best, _ = self.ask(data, missed=range(70, 120))
+        self.assertEqual((status, best), ("loose", data))
 
     def test_lines_that_overlap_their_neighbors_stay(self):
         times = [(3000 * n, 3000 * n + 4000) for n in range(20)]

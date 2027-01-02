@@ -33,6 +33,7 @@ DOWNLOADS = 3  # replacements requested from Bazarr per subtitle
 RETRY = 6 * 3600  # seconds before asking again when Bazarr has nothing to offer
 ARRIVAL = 3600  # seconds a replacement may take before the original is put back
 SURE = 0.8  # share of lines that must land within half a second to trust a transcript
+SHOWN = 0.5  # share of words heard while they are shown. Right times gave 0.72 or more.
 # Share of heard phrases that a subtitle holds, in any order, to be the text of a video. In a
 # show of short cartoons the right file had 0.5 to 0.9 and every other one less than 0.2.
 KNOWN = 0.35
@@ -233,7 +234,9 @@ def by_words(video, sub, data, state, server, others=()):
     """Compare a subtitle with a transcript when the speech alone settles nothing.
 
     Others are names and texts of subtitles that may hold the lines this video needs.
-    Returns a status, the moved subtitle if there is one, and a description.
+    Returns a status, the moved subtitle if there is one, and a description. A "loose" file has
+    the right words at times that no repair puts right. It comes with the best text so far and
+    the share of its lines that are in time.
     """
     times = cues(data)
     spans = speech_in(video, state)
@@ -288,11 +291,22 @@ def by_words(video, sub, data, state, server, others=()):
     moved, still, detail = by_segments(server, sound, tag, spans, heard, data)
     if still:
         return "ok", None, ""
-    if moved is None and detail:
-        return "held", None, detail
-    if moved is None or not better(server, sound, tag, data, moved):
-        return "unsure", None, ""
-    return "off", moved, detail
+    if moved is not None and not better(server, sound, tag, data, moved):
+        moved, detail = None, ""
+    if enough:
+        best = data if moved is None else moved
+        _, anchors = transcript.compare(said_lines(best), heard)
+        share = transcript.near_share([move for _, move in anchors]) if anchors else 0
+        if share < SURE and (moved is not None or shown(server, sound, tag, data) < SHOWN):
+            return "loose", best, share
+    if moved is not None:
+        return "off", moved, detail
+    return ("held" if detail else "unsure"), None, detail
+
+
+def shown(server, sound, tag, data):
+    lines = [(*t, text) for t, (_, text) in zip(cues(data), said_lines(data), strict=True)]
+    return transcript.said_when_shown(server, sound, lines, tag)
 
 
 def better(server, sound, tag, old, new):
@@ -300,12 +314,7 @@ def better(server, sound, tag, old, new):
 
     Loose captions can look off by their anchors although every line is shown in time.
     """
-    was, now = (
-        transcript.said_when_shown(
-            server, sound, [(*t, text) for t, (_, text) in zip(cues(d), said_lines(d))], tag
-        )
-        for d in (old, new)
-    )
+    was, now = (shown(server, sound, tag, data) for data in (old, new))
     return now >= was + 0.05
 
 
@@ -565,9 +574,13 @@ class Checker:
             "CREATE TABLE IF NOT EXISTS subtitles (path TEXT PRIMARY KEY, stamp TEXT,"
             " status TEXT, detail TEXT, downloads INTEGER DEFAULT 0, checked REAL)"
         )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS loose (video TEXT, stamp TEXT, language TEXT,"
+            " share REAL, repaired INTEGER, text BLOB)"
+        )
 
-    def stamp(self, video, sub):
-        return "|".join(f"{f.stat().st_size}:{f.stat().st_mtime_ns}" for f in (video, sub))
+    def stamp(self, *files):
+        return "|".join(f"{f.stat().st_size}:{f.stat().st_mtime_ns}" for f in files)
 
     def row(self, sub):
         query = "SELECT stamp, status, checked, downloads, detail FROM subtitles WHERE path = ?"
@@ -610,6 +623,9 @@ class Checker:
                 " downloads = downloads + excluded.downloads, checked = excluded.checked",
                 (str(sub), mark, status, detail, downloads, time.time()),
             )
+            if status == "ok":
+                key = str(video), *language(video, sub)
+                self.db.execute("DELETE FROM loose WHERE video = ? AND language = ?", key)
         if status != "ok":
             print("subtitle", status, json.dumps(sub.name), detail, flush=True)
 
@@ -720,6 +736,9 @@ class Checker:
             return "unsure"
         if moved is None and status in ("wrong", "unsure"):
             return status
+        if status == "loose":
+            self.loose(video, sub, contents[sub], moved, detail)
+            return "settled"
         if moved is not None and self.fix:
             if not self.settled(video, sub):
                 return "settled"
@@ -727,6 +746,38 @@ class Checker:
             status = "fixed"
         self.record(video, sub, status, detail)
         return "settled"
+
+    def loose(self, video, sub, data, best, share):
+        """Ask for another download, and remember this one in case none is better."""
+        if self.fix:
+            mark = self.stamp(video)
+            with self.db:
+                # Candidates for an older release of the video say nothing about this one.
+                self.db.execute(
+                    "DELETE FROM loose WHERE video = ? AND stamp != ?", (str(video), mark)
+                )
+                self.db.execute(
+                    "INSERT INTO loose VALUES (?, ?, ?, ?, ?, ?)",
+                    (str(video), mark, *language(video, sub), share, best != data, best),
+                )
+        detail = f"right words, but at best {share:.0%} of the lines in time"
+        self.download(video, sub, detail, "off")
+
+    def give_up(self, video, sub, status, detail):
+        """Nothing else to try. Keep the closest of the loose files, if there were any."""
+        found = self.db.execute(
+            "SELECT share, repaired, text FROM loose WHERE video = ? AND stamp = ? AND language = ?"
+            " ORDER BY share DESC, repaired LIMIT 1",
+            (str(video), self.stamp(video), *language(video, sub)),
+        ).fetchone()
+        if not found:
+            self.record(video, sub, status, detail)
+        elif self.settled(video, sub):
+            share, repaired, text = found
+            if sub.read_bytes() != text:
+                self.replace(sub, text)
+            detail += f", kept the closest one with {share:.0%} of its lines in time"
+            self.record(video, sub, "fixed" if repaired else "held", detail)
 
     def original(self, sub):
         backup = self.backup(sub)
@@ -776,16 +827,16 @@ class Checker:
         else:
             self.record(video, sub, finding, detail)
 
-    def download(self, video, sub, detail):
+    def download(self, video, sub, detail, finding="wrong"):
         row = self.row(sub)
         if row and row[0] == self.seen[sub] and PUT_BACK in row[4]:
             detail += PUT_BACK
         if not self.fix:
-            self.record(video, sub, "wrong", detail)
+            self.record(video, sub, finding, detail)
         elif not self.bazarr:
-            self.record(video, sub, "unmatched", detail)
+            self.give_up(video, sub, "unmatched", detail)
         elif row and row[3] >= DOWNLOADS:
-            self.record(video, sub, "held", f"{detail}, {DOWNLOADS} downloads did not fit")
+            self.give_up(video, sub, "held", f"{detail}, {DOWNLOADS} downloads did not fit")
         else:
             try:
                 self.request(video, sub, detail)
@@ -795,7 +846,7 @@ class Checker:
     def request(self, video, sub, detail):
         """Have Bazarr replace a file. Nothing is deleted unless it lists another one."""
         if not (source := self.bazarr.source(video, sub)):
-            self.record(video, sub, "held", f"{detail}, Bazarr has no record of this file")
+            self.give_up(video, sub, "held", f"{detail}, Bazarr has no record of this file")
             return
         if not self.bazarr.ready(source.provider):
             self.record(video, sub, "waiting", f"{detail}, {source.provider} is paused")
@@ -803,7 +854,7 @@ class Checker:
         found = self.bazarr.candidates(source, language(video, sub)[0].lower())
         # The list still has the current file until that is blacklisted.
         if len(found) <= (not source.blacklisted):
-            self.record(video, sub, "waiting", f"{detail}, Bazarr finds no other subtitle yet")
+            self.give_up(video, sub, "waiting", f"{detail}, Bazarr finds no other subtitle yet")
             return
         if not self.settled(video, sub):
             return
