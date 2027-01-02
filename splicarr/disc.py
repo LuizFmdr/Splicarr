@@ -440,7 +440,11 @@ def length(items):
 def titles(disc):
     result = {}
     for path in playlists(disc):
-        items = parse(path)
+        try:
+            items = parse(path)
+        except Review as error:
+            # The user can only choose from the others, so say which one this is about.
+            raise Review(f"{path.name}: {error}") from None
         if items:
             result.setdefault(items, path)
     require(result, "no readable playlists")
@@ -481,7 +485,9 @@ def choices(targets, discs, runtime=None):
     found = distinct_cuts(discs)
     if runtime:
         found.sort(key=lambda cut: min(misses(Path(cut["playlist"]), cut["seconds"], runtime)))
-    return {"targets": targets, "playlists": found} if targets and found else None
+    if not targets or not found:
+        return None
+    return {"targets": targets, "playlists": found, "runtime": runtime}
 
 
 def distinct_cuts(discs):
