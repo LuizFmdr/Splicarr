@@ -27,10 +27,13 @@ scpt workflow desktop run appimage apk pkg
 
 def blocked_file(name):
     """Match the final extension, including shortcuts disguised as video files."""
-    name = name.partition(":")[0].rstrip(" .").casefold()
-    _, dot, ext = name.rpartition(".")
-    if name == "autorun.inf" or (dot and ext in BLOCKED_EXTENSIONS):
-        return f"blocked .{ext} file in disc download"
+    # A colon is literal on Unix and introduces a stream on Windows.
+    candidates = (name, name.partition(":")[0]) if ":" in name else (name,)
+    for candidate in candidates:
+        candidate = candidate.rstrip(" .").casefold()
+        _, dot, ext = candidate.rpartition(".")
+        if candidate == "autorun.inf" or (dot and ext in BLOCKED_EXTENSIONS):
+            return f"blocked .{ext} file in disc download"
     return ""
 
 
